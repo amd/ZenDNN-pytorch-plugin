@@ -95,7 +95,6 @@ Two-phase build:
 | Variable                      | Purpose                                              |
 |-------------------------------|------------------------------------------------------|
 | `ZENTORCH_USE_LOCAL_ZENDNN=1` | Use ZenDNN from `../ZenDNN` instead of git fetch     |
-| `ZENDNNL_MANYLINUX_BUILD=1`   | Required for RHEL/Fedora/AlmaLinux/CentOS builds     |
 | `DEBUG=1`                     | Debug build (disables -O2, sets cmake Debug)         |
 | `ZENTORCH_VLLM_PLUGIN_BUILD`  | Set to `0` to skip building vLLM plugin (default: 1) |
 

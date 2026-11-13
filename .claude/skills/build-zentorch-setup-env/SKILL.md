@@ -131,8 +131,6 @@ wheel="$(find "${wheel_build_dir}" -maxdepth 1 -name '*.whl' -print -quit)"
 test -n "${wheel}"
 ```
 
-> For RHEL/Fedora/AlmaLinux/CentOS, also set: `export ZENDNNL_MANYLINUX_BUILD=1`
-
 **IMPORTANT:** Run the build in the foreground (NOT in background) with a long
 timeout (600000ms).
 
