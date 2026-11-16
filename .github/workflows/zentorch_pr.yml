@@ -1019,7 +1019,7 @@ jobs:
   unit-tests:
     name: ${{ matrix.label }}
     needs: zentorch-build
-    runs-on: amd-zenai-arc-large-dind
+    runs-on: amd-zenai-arc-small-dind
     strategy:
       fail-fast: false
       matrix:
