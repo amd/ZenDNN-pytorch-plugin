@@ -11,16 +11,16 @@ fresh prefills and cached-prefix prefills use the same op with packed
 ``sliding_window_size``. Key blocks are unpacked with the layer ISA
 (column-major ``[head_dim, block_size]`` for VEC and the other non-AMX
 kernels); values stay token-major. AMX tiles stay on native attention.
-Decode stays on the paged CPU kernel.
+An fp8 KV cache (uint8 in vLLM) is read through a float8 view and multiplied
+by the layer's k/v scale. Decode stays on the paged CPU kernel.
 
-Off unless ``ZENTORCH_PREFILL_SDPA=1``. ``ZENTORCH_SDPA=0`` still opts out.
+``ZENTORCH_SDPA=0`` opts out.
 A vLLM that already records ``_record_prefill_split`` is left alone.
 """
 
 from __future__ import annotations
 
 import copy
-import os
 
 import torch
 
@@ -36,6 +36,19 @@ logger = get_logger(__name__)
 _TARGET_MODULE = "vllm.v1.attention.backends.cpu_attn"
 _PATCH_MARKER = "_zentorch_prefill_sdpa_patched"
 
+# vLLM allocates an fp8 KV cache as uint8 and the CPU writer stores each element
+# as quant(x / scale). Same mapping as parse_fp8_kv_dtype in csrc/cpu/cpu_attn.cpp.
+_FP8_KV_CACHE_DTYPES = {
+    "fp8": torch.float8_e4m3fn,
+    "fp8_e4m3": torch.float8_e4m3fn,
+    "fp8_e5m2": torch.float8_e5m2,
+}
+
+
+def fp8_kv_cache_dtype(kv_cache_dtype: str | None) -> torch.dtype | None:
+    """The float8 dtype behind a uint8 KV cache, or None for an unquantized one."""
+    return _FP8_KV_CACHE_DTYPES.get(kv_cache_dtype or "auto")
+
 
 def should_use_zentorch_prefill_sdpa(
     attn_type: str,
@@ -46,6 +59,7 @@ def should_use_zentorch_prefill_sdpa(
     is_fp8_kv_cache: bool,
     kv_sharing_target_layer_name: str | None,
     dtype: torch.dtype,
+    kv_cache_dtype: str | None = None,
 ) -> bool:
     """True for plain decoder self-attention that zentorch_sdpa can run."""
     from vllm.v1.attention.backend import AttentionType
@@ -56,6 +70,10 @@ def should_use_zentorch_prefill_sdpa(
         return False
     # Gemma KV-shared layers project Q only and pass key/value as None.
     if kv_sharing_target_layer_name is not None:
+        return False
+    # A cached prefix has to be decoded out of the quantized cache, which is
+    # only implemented for the fp8 formats the CPU cache writer produces.
+    if is_fp8_kv_cache and fp8_kv_cache_dtype(kv_cache_dtype) is None:
         return False
     return zentorch_sdpa_supports_dtype(dtype)
 
@@ -94,7 +112,10 @@ def _gather_cached(
 
     Values are stored token-major, ``[block_size, head_dim]`` per head. VEC,
     VEC16, NEON, RVV, VXE, and VSX store keys column-major,
-    ``[head_dim, block_size]``. ``out`` is ``[n_tokens, heads, dim]``.
+    ``[head_dim, block_size]``. ``out`` is ``[n_tokens, heads, dim]``. An fp8
+    cache keeps the same layout with one byte per element; pass it as a float8
+    view so ``copy_`` decodes it (exactly) rather than casting the raw bytes.
+    The caller applies the k/v scale.
     """
     if n_tokens <= 0:
         return
@@ -141,6 +162,8 @@ def _pack_kv(
     key_column_major: bool,
     sliding_window_size: int = 0,
     is_causal: bool = True,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, list[int]] | None:
     """Pack K/V and return the token count actually stored for each request.
 
@@ -201,6 +224,10 @@ def _pack_kv(
                 packed_value[offset : offset + n_prefix],
                 column_major=False,
             )
+            if k_scale != 1.0:
+                packed_key[offset : offset + n_prefix].mul_(k_scale)
+            if v_scale != 1.0:
+                packed_value[offset : offset + n_prefix].mul_(v_scale)
         end = offset + n_prefix + (q1 - q0)
         packed_key[offset + n_prefix : end].copy_(key[q0:q1])
         packed_value[offset + n_prefix : end].copy_(value[q0:q1])
@@ -273,11 +300,16 @@ def zentorch_prefill_sdpa(
     sliding_window: int | None = None,
     is_causal: bool = True,
     key_column_major: bool = True,
+    kv_cache_dtype: str | None = None,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
 ) -> bool:
     """Fill the prefill suffix of ``output``. Decode rows are left untouched.
 
     Returns ``False`` when a cached prefix is not fully present in the block
     table. The caller must run native attention for that request.
+    ``k_scale``/``v_scale`` are applied only to a cached prefix read from an
+    fp8 ``kv_cache_dtype``, matching vLLM's dequant of that cache.
     """
     # None and -1 are "no window". A positive width is the ZenDNN width.
     window = 0 if sliding_window is None or sliding_window < 0 else sliding_window
@@ -332,6 +364,12 @@ def zentorch_prefill_sdpa(
         )
         return True
 
+    fp8_dtype = fp8_kv_cache_dtype(kv_cache_dtype)
+    if fp8_dtype is not None:
+        key_cache = key_cache.view(fp8_dtype)
+        value_cache = value_cache.view(fp8_dtype)
+    else:
+        k_scale = v_scale = 1.0
     packed = _pack_kv(
         prefill_key,
         prefill_value,
@@ -343,6 +381,8 @@ def zentorch_prefill_sdpa(
         key_column_major=key_column_major,
         sliding_window_size=window,
         is_causal=is_causal,
+        k_scale=k_scale,
+        v_scale=v_scale,
     )
     if packed is None:
         return False
@@ -474,6 +514,7 @@ def _do_patch_prefill_sdpa() -> bool:
             is_fp8_kv_cache=self.is_fp8_kv_cache,
             kv_sharing_target_layer_name=self.kv_sharing_target_layer_name,
             dtype=_model_dtype(),
+            kv_cache_dtype=self.kv_cache_dtype,
         )
 
     def _forward(
@@ -517,6 +558,9 @@ def _do_patch_prefill_sdpa() -> bool:
                 self.sliding_window,
                 attn_metadata.causal,
                 key_column_major=getattr(layer, "isa", "vec") not in ("amx", "amx_fp8"),
+                kv_cache_dtype=self.kv_cache_dtype,
+                k_scale=getattr(layer, "_k_scale_float", 1.0),
+                v_scale=getattr(layer, "_v_scale_float", 1.0),
             ):
                 if attn_metadata.num_native_reqs == 0:
                     return output
@@ -576,13 +620,7 @@ def _do_patch_prefill_sdpa() -> bool:
 
 
 def _apply_prefill_sdpa_patch() -> bool:
-    """Opt in with ``ZENTORCH_PREFILL_SDPA=1``. ``ZENTORCH_SDPA=0`` still opts out."""
-    if os.environ.get("ZENTORCH_PREFILL_SDPA", "0") != "1":
-        logger.debug(
-            "[zentorch] prefill SDPA patch disabled "
-            "(set ZENTORCH_PREFILL_SDPA=1 to enable)"
-        )
-        return False
+    """Apply the prefill SDPA patch. ``ZENTORCH_SDPA=0`` opts out."""
     if not zentorch_sdpa_enabled():
         logger.debug("[zentorch] prefill SDPA patch disabled or op unavailable")
         return False
