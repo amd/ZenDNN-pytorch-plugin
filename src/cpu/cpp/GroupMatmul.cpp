@@ -431,26 +431,6 @@ static bool validate_all_inputs(
   return validate_moe_params(topk_weights, row_ptrs, moe_output);
 }
 
-// Maps activation string to LowOHA gated activation enum.
-// Supported: "none", "silu", "gelu", "gelu_tanh", "swigluoai".
-// "gelu" and "gelu_tanh" both use gelu_and_mul; fused kernels apply
-// tanh-approx GELU (matches vLLM MoEActivation.GELU_TANH / Gemma-4).
-static zendnnl::lowoha::matmul::grp_matmul_gated_act_t
-map_activation_to_gated_act(std::string_view activation) {
-  using gated_act_t = zendnnl::lowoha::matmul::grp_matmul_gated_act_t;
-  if (activation.empty() || activation == "none")
-    return gated_act_t::none;
-  if (activation == "silu")
-    return gated_act_t::silu_and_mul;
-  if (activation == "gelu" || activation == "gelu_tanh")
-    return gated_act_t::gelu_and_mul;
-  if (activation == "swigluoai")
-    return gated_act_t::swiglu_oai_mul;
-  ZENTORCH_CHECK(false, "zentorch_group_matmul: unsupported activation '",
-                 std::string(activation), "'");
-  return gated_act_t::none;
-}
-
 void zentorch_group_matmul_out_impl(
     const std::vector<torch::stable::Tensor> &gemm_outputs,
     const std::vector<torch::stable::Tensor> &inputs,
@@ -477,7 +457,9 @@ void zentorch_group_matmul_out_impl(
           : expert_capacity_bytes(*w2_weights[0],
                                   static_cast<int64_t>(w2_weights.size()));
 
-  const auto gated_act_type = map_activation_to_gated_act(activation);
+  const auto gated_act_type = map_activation_to_gated_act<
+      zendnnl::lowoha::matmul::grp_matmul_gated_act_t>(activation,
+                                                       "zentorch_group_matmul");
   const bool use_gated_act =
       gated_act_type != zendnnl::lowoha::matmul::grp_matmul_gated_act_t::none;
 

@@ -28,6 +28,15 @@ at_ops = torch.ops.aten
 _SUPPORTED_MOE_ACTIVATIONS = ("gelu", "gelu_tanh", "silu", "swigluoai")
 
 
+def fused_ffn_mode() -> int:
+    """ZENTORCH_FUSED_FFN: 0 = no dense-FFN fusion, 1 = vLLM dense-MLP patch
+    (default), 2 = gate/up linear + gated activation graph fusion."""
+    mode = os.environ.get("ZENTORCH_FUSED_FFN", "1")
+    if mode not in ("0", "1", "2"):
+        raise ValueError(f"ZENTORCH_FUSED_FFN must be 0, 1 or 2, got {mode!r}")
+    return int(mode)
+
+
 # When arg_index is none, it will check for node
 def get_tensor(fx_graph, node, arg_index=None):
     if arg_index is not None:

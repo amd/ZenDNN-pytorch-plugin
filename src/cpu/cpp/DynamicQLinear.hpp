@@ -5,10 +5,13 @@
 
 #pragma once
 
+#include "EnvReader.hpp"
+#include "Memory.hpp"
 #include "Utils.hpp"
 #include <ATen/ATen.h>
 #include <c10/util/Optional.h>
 #include <string>
+#include <string_view>
 #include <torch/csrc/stable/tensor.h>
 
 namespace zentorch {
@@ -66,6 +69,66 @@ check_weight_and_infer_is_da8w4(const torch::stable::Tensor &input,
                    ") for input K (", K, "); expected K, K/2, or K/8");
     return false; // unreachable
   }
+}
+
+// Fills the matmul_direct dtypes and quant params for dynamic per-token s8
+// activations x s8 (DA8W8, per-channel {N} or {1, N} scales) or s4 (DA8W4,
+// per-group {G, N} scales) weights of a [N, K-dim] weight.
+inline void
+set_dynamic_quant_params(zendnnl::lowoha::matmul::matmul_params &params,
+                         const torch::stable::Tensor &weight_scales, int64_t M,
+                         int64_t N, bool is_da8w4) {
+  params.dtypes.wei = is_da8w4 ? data_type_t::s4 : data_type_t::s8;
+  params.dtypes.compute = data_type_t::s8;
+  params.dynamic_quant = true;
+
+  // Dynamic per-token source scale: buffer computed at runtime by the kernel.
+  // src_scale.dt must match wei_scale.dt (DLP backend requirement).
+  params.quant_params.src_scale.buff = nullptr;
+  params.quant_params.src_scale.dt = get_zendnnl_dtype(weight_scales);
+  params.quant_params.src_scale.dims = {M, 1};
+
+  params.quant_params.wei_scale.buff = weight_scales.data_ptr();
+  params.quant_params.wei_scale.dt = get_zendnnl_dtype(weight_scales);
+  if (is_da8w4) {
+    params.quant_params.wei_scale.dims = {weight_scales.size(0), N};
+  } else {
+    // Per-channel: normalize 1D {N} to 2D {1, N} as required by LowOHA.
+    auto ws_dims = std::vector<int64_t>(weight_scales.sizes().begin(),
+                                        weight_scales.sizes().end());
+    if (ws_dims.size() == 1) {
+      ws_dims = {1, ws_dims[0]};
+    }
+    params.quant_params.wei_scale.dims = ws_dims;
+  }
+}
+
+// Prepacked weights are supported only for DA8W8 (s8); packed-s4 DA8W4
+// weights are never prepacked. Checked regardless of ZENTORCH_ENABLE_CHECKS.
+inline void check_prepacked_weight_is_da8w8(bool is_weight_prepacked,
+                                            bool is_da8w4,
+                                            std::string_view op_name) {
+  ZENTORCH_CHECK(!is_weight_prepacked || !is_da8w4, op_name,
+                 ": prepacked weights are supported only on the DA8W8 (int8 "
+                 "weight) path, not DA8W4.");
+}
+
+// Dynamic-quant weight scales are read through a raw data_ptr() in the dtype
+// set_dynamic_quant_params passes to ZenDNN. Checked only with
+// ZENTORCH_ENABLE_CHECKS=1.
+inline void
+check_dynamic_quant_weight_scales(const torch::stable::Tensor &weight_scales,
+                                  std::string_view op_name) {
+  if (!zentorch_checks_enabled()) {
+    return;
+  }
+  ZENTORCH_CHECK(weight_scales.scalar_type() == c10::kFloat ||
+                     weight_scales.scalar_type() == c10::kBFloat16,
+                 op_name, ": weight_scales must be float32 or bfloat16, got ",
+                 weight_scales.scalar_type());
+  ZENTORCH_CHECK(weight_scales.is_contiguous(), op_name,
+                 ": weight_scales must be contiguous; the calling replacement "
+                 "path must normalize it");
 }
 
 // Dynamic-quantization linear op (DA8W8 / DA8W4).

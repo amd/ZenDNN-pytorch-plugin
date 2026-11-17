@@ -302,6 +302,20 @@ class TestFusedMLPPatch(unittest.TestCase):
                 fmp._TARGET_MODULE, fmp._do_patch_fused_mlp
             )
 
+    def test_not_armed_for_other_modes(self):
+        import os
+
+        from zentorch.vllm import _fused_mlp_patch as fmp
+
+        for mode in ("0", "2"):
+            with (
+                self.subTest(mode=mode),
+                unittest.mock.patch.dict(os.environ, {"ZENTORCH_FUSED_FFN": mode}),
+                unittest.mock.patch.object(fmp, "patch_now_or_on_import") as arm,
+            ):
+                self.assertFalse(fmp._apply_fused_mlp_patch_impl())
+                arm.assert_not_called()
+
     def _make_mlp(self, hidden, intermediate, with_expert_gate):
         class SiluAndMul(torch.nn.Module):
             def forward(self, x):

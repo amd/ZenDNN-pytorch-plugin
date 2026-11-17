@@ -17,11 +17,6 @@ using namespace zendnnl::interface;
 
 namespace zentorch {
 
-static inline bool zentorch_checks_enabled() {
-  return static_cast<bool>(
-      EnvReader::getEnvVariableAsInt("ZENTORCH_ENABLE_CHECKS"));
-}
-
 // Dtype checks (input, weight_scales, bias) common to both modes. The
 // weight_scales and bias constraints are identical; only the input differs:
 // DA8W8 accepts bf16 or f32, DA8W4 is bf16-only (allow_fp32_input == false).
@@ -40,12 +35,7 @@ static void check_valid_common_dtypes_for_qlinear(const TensorT &input,
                  allow_fp32_input ? "bfloat16 or float32" : "bfloat16",
                  ", got ", input.scalar_type());
 
-  const bool is_scales_fp32 = (weight_scales.scalar_type() == c10::kFloat);
-  const bool is_scales_bf16 = (weight_scales.scalar_type() == c10::kBFloat16);
-  ZENTORCH_CHECK(is_scales_fp32 || is_scales_bf16,
-                 "zentorch_dynamic_qlinear: weight_scales must be float32 or "
-                 "bfloat16, got ",
-                 weight_scales.scalar_type());
+  check_dynamic_quant_weight_scales(weight_scales, "zentorch_dynamic_qlinear");
 
   if (bias.defined()) {
     ZENTORCH_CHECK(
@@ -75,25 +65,19 @@ static void zentorch_dynamic_qlinear_impl(
   ZENTORCH_LOG(INFO) << "result dimensions: ["
                      << c10::Join(", ", result_2d.sizes()) << "]";
 
-  ZENTORCH_CHECK(!is_weight_prepacked || !is_da8w4,
-                 "zentorch_dynamic_qlinear: prepacked weights are supported "
-                 "only on the DA8W8 (int8 weight) path, not DA8W4.");
+  check_prepacked_weight_is_da8w8(is_weight_prepacked, is_da8w4,
+                                  "zentorch_dynamic_qlinear");
 
   const int64_t M = input_2d.size(0);
   const int64_t K = input_2d.size(1);
   // Weight is [N, K-dim]; N = size(0) for all modes.
   const int64_t N = weight.size(0);
 
-  zendnnl::lowoha::matmul::matmul_data_types dtypes;
-  dtypes.src = get_zendnnl_dtype(input_2d);
-  dtypes.wei = is_da8w4 ? data_type_t::s4 : data_type_t::s8;
-  dtypes.dst = get_zendnnl_dtype(result_2d);
-  dtypes.bias = bias.defined() ? get_zendnnl_dtype(bias) : data_type_t::none;
-  dtypes.compute = data_type_t::s8;
-
   zendnnl::lowoha::matmul::matmul_params params;
-  params.dtypes = dtypes;
-  params.dynamic_quant = true;
+  params.dtypes.src = get_zendnnl_dtype(input_2d);
+  params.dtypes.dst = get_zendnnl_dtype(result_2d);
+  params.dtypes.bias =
+      bias.defined() ? get_zendnnl_dtype(bias) : data_type_t::none;
   // lowoha_algo is left unset: ZenDNN auto-detects W4A8 (dynamic s8 x s4) and
   // routes it to AOCL-DLP, honoring any runtime algo override.
   params.plugin_op = zentorch_op_name;
@@ -102,26 +86,7 @@ static void zentorch_dynamic_qlinear_impl(
     params.mem_format_b = 'r';
   }
 
-  // Dynamic per-token source scale: buffer computed at runtime by the kernel.
-  // src_scale.dt must match wei_scale.dt (DLP backend requirement).
-  params.quant_params.src_scale.buff = nullptr;
-  params.quant_params.src_scale.dt = get_zendnnl_dtype(weight_scales);
-  params.quant_params.src_scale.dims = {M, 1};
-
-  params.quant_params.wei_scale.buff = weight_scales.data_ptr();
-  params.quant_params.wei_scale.dt = get_zendnnl_dtype(weight_scales);
-  if (is_da8w4) {
-    // Per-group weight scale {G, N}.
-    params.quant_params.wei_scale.dims = {weight_scales.size(0), N};
-  } else {
-    // Per-channel: normalize 1D {N} to 2D {1, N} as required by LowOHA.
-    auto ws_dims = std::vector<int64_t>(weight_scales.sizes().begin(),
-                                        weight_scales.sizes().end());
-    if (ws_dims.size() == 1) {
-      ws_dims = {1, ws_dims[0]};
-    }
-    params.quant_params.wei_scale.dims = ws_dims;
-  }
+  set_dynamic_quant_params(params, weight_scales, M, N, is_da8w4);
 
   zendnnl::lowoha::matmul::matmul_batch_params_t batch_params;
 
@@ -192,13 +157,11 @@ static void dispatch_dynamic_qlinear(const torch::stable::Tensor &input,
   // dynamic activation that may legitimately be non-contiguous, not a static
   // param under this contract.
   if (zentorch_checks_enabled()) {
+    // weight_scales contiguity is checked with its dtype in
+    // check_valid_common_dtypes_for_qlinear.
     ZENTORCH_CHECK(weight.is_contiguous(),
                    "zentorch_dynamic_qlinear: weight must be contiguous; "
                    "the calling replacement path must normalize it");
-    ZENTORCH_CHECK(
-        weight_scales.is_contiguous(),
-        "zentorch_dynamic_qlinear: weight_scales must be contiguous; "
-        "the calling replacement path must normalize it");
     if (bias_t.defined()) {
       ZENTORCH_CHECK(bias_t.dim() == 1 && bias_t.size(0) == weight.size(0),
                      "zentorch_dynamic_qlinear: bias must be 1D with size N (",

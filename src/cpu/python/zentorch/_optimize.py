@@ -25,6 +25,7 @@ from ._custom_op_replacement import (
     qkv_fusion,
     qlinear_reorder_optimizations,
 )
+from ._linear_gated_act_fusion import zentorch_linear_gated_act_fusion
 from ._prepack_pass import add_zentorch_weight_prepack_ops
 from ._eltwise_unary_fusions import zentorch_eltwise_unary_fusions
 from ._eltwise_binary_fusions import zentorch_eltwise_binary_fusions
@@ -36,7 +37,7 @@ from ._qop_replacement import replace_with_zentorch_qops
 from ._unary_fusions import zentorch_unary_post_op_fusions
 from ._unary_binary_fusions import zentorch_unary_binary_post_op_fusions
 from ._binary_binary_fusions import zentorch_binary_binary_post_op_fusions
-from ._utils import _is_used_by_zentorch_qlinear
+from ._utils import _is_used_by_zentorch_qlinear, fused_ffn_mode
 
 # make a logger for this file
 logger = get_logger(__name__)
@@ -138,6 +139,12 @@ def optimize(fx_graph):
     ):
         # replace zendnn ops with zendnn custom passes
         optimized_graph = add_zentorch_weight_prepack_ops(optimized_graph)
+
+    # Gate/up linear + gated activation fusion. Runs after the weight prepack
+    # pass, so a frozen gate/up weight reaches the fused op prepacked, and
+    # before the linear post-op fusions, which would consume the gate/up linear.
+    if fused_ffn_mode() == 2:
+        optimized_graph = zentorch_linear_gated_act_fusion(optimized_graph)
 
     # do all linear fusions first
     optimized_graph = zentorch_binary_binary_post_op_fusions(optimized_graph)

@@ -126,4 +126,11 @@ private:
   EnvReader &operator=(const EnvReader &) = delete;
 };
 
+// ZENTORCH_ENABLE_CHECKS=1 (default 0) turns on the input validation that
+// callers on the compiled path already guarantee.
+inline bool zentorch_checks_enabled() {
+  return static_cast<bool>(
+      EnvReader::getEnvVariableAsInt("ZENTORCH_ENABLE_CHECKS"));
+}
+
 } // namespace zentorch

@@ -952,4 +952,28 @@ inline void create_zendnnl_quantized_tensor(const torch::stable::Tensor &tensor,
   }
 }
 
+// Maps an activation string to a LowOHA gated activation. GatedActT is
+// matmul_gated_act_t (matmul_direct) or grp_matmul_gated_act_t
+// (group_matmul_direct); both enums have the same values.
+// Supported: "none", "silu", "gelu", "gelu_tanh", "swigluoai".
+// "gelu" and "gelu_tanh" both map to the same gelu_and_mul: ZenDNN applies
+// exact-erf GELU on the AOCL epilogue and the int8 custom kernel, and a
+// tanh-approx GELU on the bf16/f16 custom kernels (matches vLLM
+// MoEActivation.GELU_TANH / Gemma-4).
+template <typename GatedActT>
+inline GatedActT map_activation_to_gated_act(std::string_view activation,
+                                             std::string_view op_name) {
+  if (activation.empty() || activation == "none")
+    return GatedActT::none;
+  if (activation == "silu")
+    return GatedActT::silu_and_mul;
+  if (activation == "gelu" || activation == "gelu_tanh")
+    return GatedActT::gelu_and_mul;
+  if (activation == "swigluoai")
+    return GatedActT::swiglu_oai_mul;
+  ZENTORCH_CHECK(false, std::string(op_name), ": unsupported activation '",
+                 std::string(activation), "'");
+  return GatedActT::none;
+}
+
 } // namespace zentorch

@@ -2356,3 +2356,116 @@ def zentorch_dynamic_qlinear_lowering(
             zentorch_op_name,
         )
     )
+
+
+# -----------------------------------------------------------------------------
+# Linear gated activation ExternKernel + lowering
+#
+# Schema (see src/cpu/cpp/LinearGatedAct.cpp):
+#   zentorch_linear_gated_act(Tensor input, Tensor weight,
+#                             Tensor? weight_scales=None, *, str activation,
+#                             bool is_weight_prepacked, str zentorch_op_name)
+#                             -> Tensor
+#   zentorch_linear_gated_act.out(Tensor input, Tensor weight,
+#                                 Tensor? weight_scales=None, *,
+#                                 str activation, bool is_weight_prepacked,
+#                                 str zentorch_op_name, Tensor(a!) out) -> ()
+#
+# `weight_scales` (DA8W8 / DA8W4) is the trailing optional positional, so an
+# absent one is filled by fill_non_provided_args.
+#
+# As for zentorch_dynamic_qlinear, the functional op lowers to a stock
+# ExternKernelOut bound to the `.out` overload: Inductor allocates and reuses
+# the [M, I] output buffer and calls the out-first
+# `..._linear_gated_act_out` C-shim on cpp_wrapper.
+# -----------------------------------------------------------------------------
+
+
+class zentorch_LinearGatedAct(ExternKernelOut):
+    def __init__(
+        self,
+        layout,
+        inputs,
+        constant_args=(),
+        kwargs=None,
+    ) -> None:
+        self.device_type = get_device_type(inputs[0])
+        super().__init__(
+            layout,
+            inputs,
+            constant_args,
+            kwargs,
+            op_overload=torch.ops.zentorch.zentorch_linear_gated_act.out,
+            cpp_kernel_name="aoti_torch_cpu_zentorch_linear_gated_act_out",
+        )
+
+    def codegen(self, wrapper):
+        wrapper.include_extra_header(_ZENTORCH_HEADER)
+        super().codegen(wrapper)
+
+    @classmethod
+    def create(
+        cls, input, weight, weight_scales, activation, is_weight_prepacked, name
+    ):
+        # The kernel reads every tensor through a raw data_ptr().
+        input = cls.require_contiguous(cls.realize_input(input))
+        weight = cls.require_contiguous(cls.realize_input(weight))
+
+        *m, _ = input.get_size()
+        # weight is the merged gate/up projection: bf16 or int8 [2I, K], or
+        # packed DA8W4 [2I, K/2] int8 / [2I, K/8] int32; the output is [M, I].
+        gate_up_features, _ = weight.get_size()
+        output_size = list(m) + [gate_up_features // 2]
+
+        inputs = [input, weight]
+        if weight_scales is not None:
+            weight_scales = cls.require_contiguous(cls.realize_input(weight_scales))
+            inputs.append(weight_scales)
+
+        device = input.get_device()
+        assert device is not None
+
+        return zentorch_LinearGatedAct(
+            layout=FixedLayout(
+                device=device,
+                dtype=input.get_dtype(),
+                size=output_size,
+            ),
+            inputs=inputs,
+            constant_args=(),
+            kwargs={
+                "activation": activation,
+                "is_weight_prepacked": is_weight_prepacked,
+                "zentorch_op_name": name,
+            },
+        )
+
+    def apply_constraint(self):
+        pass
+
+
+@register_lowering(
+    torch.ops.zentorch.zentorch_linear_gated_act.default,
+    type_promotion_kind=None,
+)
+def zentorch_linear_gated_act_lowering(
+    input: TensorBox,
+    weight: TensorBox,
+    weight_scales: TensorBox = None,
+    activation="silu",
+    is_weight_prepacked=False,
+    zentorch_op_name="zentorch::zentorch_linear_gated_act",
+):
+    # Lowered to the out-variant shim via ExternKernelOut; count it so tests
+    # can confirm the flow.
+    counters["zentorch"]["zentorch_linear_gated_act_out"] += 1
+    return TensorBox.create(
+        zentorch_LinearGatedAct.create(
+            input,
+            weight,
+            weight_scales,
+            activation,
+            is_weight_prepacked,
+            zentorch_op_name,
+        )
+    )

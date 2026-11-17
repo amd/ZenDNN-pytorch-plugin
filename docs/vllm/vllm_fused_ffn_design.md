@@ -860,8 +860,17 @@ print(llm.generate('Hello, world!'))
 ### Configuration
 
 **Environment Variables**:
-- `ZENTORCH_FUSED_FFN` - The vLLM dense-MLP → fused-FFN replacement
-  (default: enabled; set `0` to disable)
+- `ZENTORCH_FUSED_FFN` - Dense-FFN fusion mode:
+  - `0`: no FFN fusion; the original `forward` runs unchanged.
+  - `1` (default): this vLLM dense-MLP → fused-FFN replacement.
+  - `2`: instead of this replacement, the zentorch graph pass fuses the
+    gate/up linear and its gated activation into
+    `zentorch_linear_gated_act` (compiled runs only; also applies to
+    `torch.compile(backend="zentorch")` outside vLLM). Only bf16, DA8W8 and
+    DA8W4 gate/up projections without a bias, on 2-D activations, are fused:
+    ZenDNN writes the `[M, I]` output directly only on routes that fail for
+    fp32, and for a gate/up bias at prompt-sized M.
+  - Any other value raises an error.
 
 **Runtime Control**:
 When enabled, an MLP module is fused only when all hold:
@@ -897,7 +906,7 @@ export VLLM_LOGGING_LEVEL=DEBUG
 ```
 
 **Possible Causes**:
-- `ZENTORCH_FUSED_FFN` set to something other than 1 → fusion disabled
+- `ZENTORCH_FUSED_FFN` set to 0 or 2 → this replacement disabled
 - Not running on a Zen CPU → zentorch Zen plugin inactive
 - zentorch not installed / import failed → install zentorch
 - Weights not FP32/BF16, DA8W8 or DA8W4 → fusion skipped

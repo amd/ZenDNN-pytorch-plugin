@@ -19,14 +19,13 @@ everything else falls back to the original ``forward`` unchanged.
 
 from __future__ import annotations
 
-import os
 from typing import Callable, Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
 
 from zentorch._logging import get_logger
-from zentorch._utils import _SUPPORTED_MOE_ACTIVATIONS
+from zentorch._utils import _SUPPORTED_MOE_ACTIVATIONS, fused_ffn_mode
 from zentorch.vllm._import_hook import patch_now_or_on_import
 
 logger = get_logger(__name__)
@@ -455,13 +454,13 @@ def _do_patch_fused_mlp() -> bool:
 
 
 def _apply_fused_mlp_patch_impl() -> bool:
-    """Fuse dense MLPs on Zen CPU unless ``ZENTORCH_FUSED_FFN=0``.
+    """Fuse dense MLPs on Zen CPU when ``ZENTORCH_FUSED_FFN=1`` (the default).
 
     Arms the fused-MLP wrapper on
     ``base_loader.process_weights_after_loading`` (deferred until that module
     imports) via the shared post-import hook.
     """
-    if os.environ.get("ZENTORCH_FUSED_FFN", "1") != "1":
+    if fused_ffn_mode() != 1:
         logger.debug(
             "[zentorch] Fused MLP replacement disabled; using native MLP "
             "(set ZENTORCH_FUSED_FFN=1 to enable the zentorch fused FFN)"

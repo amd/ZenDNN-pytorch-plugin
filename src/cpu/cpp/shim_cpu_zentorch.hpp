@@ -285,6 +285,11 @@ AOTI_TORCH_EXPORT AOTITorchError aoti_torch_cpu_zentorch_fused_ffn_concat_out(
     const char *activation, AtenTensorHandle *w13_scale,
     AtenTensorHandle *w2_scale, const char *zentorch_op_name);
 
+AOTI_TORCH_EXPORT AOTITorchError aoti_torch_cpu_zentorch_linear_gated_act_out(
+    AtenTensorHandle out, AtenTensorHandle input, AtenTensorHandle weight,
+    AtenTensorHandle *weight_scales, const char *activation,
+    bool is_weight_prepacked, const char *zentorch_op_name);
+
 // ============================================================================
 // RMS norm. `zentorch_rms_norm` returns a normalized output tensor.
 // `zentorch_add_rms_norm_` is void-returning and mutates two args in place:

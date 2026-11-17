@@ -8,6 +8,7 @@
 #include "FusedFFN.hpp"
 #include "FusedMoE.hpp"
 #include "Linear.hpp"
+#include "LinearGatedAct.hpp"
 #include "QLinear.hpp"
 #include "QuantEmbedBag.hpp"
 #include "RMS_norm.hpp"
@@ -806,6 +807,21 @@ AOTITorchError aoti_torch_cpu_zentorch_fused_ffn_concat_out(
         stable_optional_from_handle(w2_bias), activation,
         stable_optional_from_handle(w13_scale),
         stable_optional_from_handle(w2_scale), zentorch_op_name);
+  });
+}
+
+// Out variant: Inductor passes the `out` buffer first (aten out-shim
+// convention); the op takes it as its last, kwarg-only argument.
+AOTITorchError aoti_torch_cpu_zentorch_linear_gated_act_out(
+    AtenTensorHandle out, AtenTensorHandle input, AtenTensorHandle weight,
+    AtenTensorHandle *weight_scales, const char *activation,
+    bool is_weight_prepacked, const char *zentorch_op_name) {
+  ZENTORCH_AOTI_SHIM({
+    auto out_stable = stable_from_handle(out);
+    zentorch::zentorch_linear_gated_act_out(
+        stable_from_handle(input), stable_from_handle(weight),
+        stable_optional_from_handle(weight_scales), activation,
+        is_weight_prepacked, zentorch_op_name, out_stable);
   });
 }
 
