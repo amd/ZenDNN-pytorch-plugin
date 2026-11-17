@@ -4,12 +4,7 @@
  ******************************************************************************/
 
 #include "../../../Utils.hpp"
-
-#include <ATen/ops/exp.h>
-#include <ATen/ops/matmul.h>
-#include <ATen/ops/tril.h>
-#include <ATen/record_function.h>
-#include <torch/all.h>
+#include "GdnStableOps.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -17,12 +12,12 @@
 
 namespace zentorch {
 
-at::Tensor zentorch_gdn_chunk_scaled_dot_kkt_fwd(
-    const at::Tensor &k, const at::Tensor &g, const at::Tensor &beta,
-    const at::Tensor &cu_seqlens, const at::Tensor &chunk_indices,
-    int64_t chunk_size, std::string zentorch_op_name) {
-  RECORD_FUNCTION("zentorch::gdn_chunk_scaled_dot_kkt_fwd",
-                  c10::ArrayRef<c10::IValue>({}));
+torch::stable::Tensor zentorch_gdn_chunk_scaled_dot_kkt_fwd(
+    const torch::stable::Tensor &k, const torch::stable::Tensor &g,
+    const torch::stable::Tensor &beta, const torch::stable::Tensor &cu_seqlens,
+    const torch::stable::Tensor &chunk_indices, int64_t chunk_size,
+    std::string zentorch_op_name) {
+  ZENTORCH_RECORD_SCOPE("zentorch::gdn_chunk_scaled_dot_kkt_fwd");
 
   ZENTORCH_CHECK(k.dim() == 4, "k must be 4-D (B, T, Hg, K)");
   ZENTORCH_CHECK(beta.dim() == 3, "beta must be 3-D (B, T, H)");
@@ -62,18 +57,26 @@ at::Tensor zentorch_gdn_chunk_scaled_dot_kkt_fwd(
 
   const int64_t NT = chunk_indices.size(0);
 
-  at::Tensor A = at::zeros({B, T, H, BT}, k.options().dtype(c10::kFloat));
+  torch::stable::Tensor A =
+      torch::stable::new_zeros(k, {B, T, H, BT}, c10::kFloat);
 
   if (NT == 0 || H == 0 || T == 0) {
     return A;
   }
 
-  at::Tensor k_f = k.to(c10::kFloat);
-  at::Tensor beta_f = beta.to(c10::kFloat);
-  at::Tensor g_f = g.to(c10::kFloat);
+  torch::stable::Tensor k_f = torch::stable::to(k, c10::kFloat);
+  torch::stable::Tensor beta_f = torch::stable::to(beta, c10::kFloat);
+  torch::stable::Tensor g_f = torch::stable::to(g, c10::kFloat);
 
   const int32_t *cu_seqlens_p = cu_seqlens.const_data_ptr<int32_t>();
   const int32_t *chunk_indices_p = chunk_indices.const_data_ptr<int32_t>();
+
+  // t[0, start:start+len, head] for a (1, T, heads, ...) tensor.
+  auto block = [](const torch::stable::Tensor &t, int64_t start, int64_t len,
+                  int64_t head) {
+    return torch::stable::select(
+        gdn::narrow(torch::stable::select(t, 0, 0), 0, start, len), 1, head);
+  };
 
   for (int64_t row = 0; row < NT; ++row) {
     const int32_t seq_idx = chunk_indices_p[2 * row + 0];
@@ -86,34 +89,28 @@ at::Tensor zentorch_gdn_chunk_scaled_dot_kkt_fwd(
     if (chunk_len <= 0)
       continue;
 
-    at::Tensor tril_mask = at::tril(
-        at::ones({chunk_len, chunk_len}, k.options().dtype(c10::kBool)),
-        /*diagonal=*/-1);
-
     for (int64_t h = 0; h < H; ++h) {
       const int64_t kh = h / r;
 
-      at::Tensor k_chunk =
-          k_f.select(0, 0).narrow(0, cs_start, chunk_len).select(1, kh);
-      at::Tensor beta_chunk =
-          beta_f.select(0, 0).narrow(0, cs_start, chunk_len).select(1, h);
-      at::Tensor g_chunk =
-          g_f.select(0, 0).narrow(0, cs_start, chunk_len).select(1, h);
+      torch::stable::Tensor k_chunk = block(k_f, cs_start, chunk_len, kh);
+      torch::stable::Tensor beta_chunk = block(beta_f, cs_start, chunk_len, h);
+      torch::stable::Tensor g_chunk = block(g_f, cs_start, chunk_len, h);
 
       // (β · k) @ k.T  with exp(g[i] - g[j]) decay, strict lower triangle.
-      at::Tensor kb = k_chunk * beta_chunk.unsqueeze(-1);
-      at::Tensor A_chunk = at::matmul(kb, k_chunk.transpose(-1, -2));
+      torch::stable::Tensor kb =
+          gdn::mul(k_chunk, torch::stable::unsqueeze(beta_chunk, 1));
+      torch::stable::Tensor A_chunk =
+          torch::stable::matmul(kb, torch::stable::transpose(k_chunk, 0, 1));
 
-      at::Tensor decay = at::exp(g_chunk.unsqueeze(-1) - g_chunk.unsqueeze(0));
-      A_chunk = A_chunk * decay;
+      torch::stable::Tensor decay =
+          gdn::exp(gdn::sub(torch::stable::unsqueeze(g_chunk, 1),
+                            torch::stable::unsqueeze(g_chunk, 0)));
+      A_chunk = gdn::mul(A_chunk, decay);
 
-      A_chunk = at::where(tril_mask, A_chunk, A_chunk.new_zeros({}));
+      A_chunk = gdn::tril(A_chunk, /*diagonal=*/-1);
 
-      A.select(0, 0)
-          .narrow(0, cs_start, chunk_len)
-          .select(1, h)
-          .narrow(-1, 0, chunk_len)
-          .copy_(A_chunk);
+      gdn::copy_(gdn::narrow(block(A, cs_start, chunk_len, h), 1, 0, chunk_len),
+                 A_chunk);
     }
   }
 

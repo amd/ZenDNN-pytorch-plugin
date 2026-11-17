@@ -4,15 +4,14 @@
  ******************************************************************************/
 
 #include "../../../Utils.hpp"
+#include "GdnStableOps.hpp"
 
-#include <ATen/Parallel.h>
-#include <ATen/record_function.h>
 #include <c10/util/BFloat16.h>
 #include <c10/util/Half.h>
-#include <torch/all.h>
 
 #include <cmath>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace zentorch {
@@ -32,8 +31,8 @@ inline void process_row(int64_t D, const x_t *x_row, x_t *out_row, float eps) {
 }
 
 template <typename x_t>
-void run_dispatched(const at::Tensor &x, at::Tensor &out, float eps, int64_t D,
-                    int64_t num_rows) {
+void run_dispatched(const torch::stable::Tensor &x, torch::stable::Tensor &out,
+                    float eps, int64_t D, int64_t num_rows) {
   const int64_t ndim = x.dim();
   const int64_t outer_ndim = ndim - 1;
 
@@ -47,33 +46,34 @@ void run_dispatched(const at::Tensor &x, at::Tensor &out, float eps, int64_t D,
   }
 
   const x_t *x_base = x.const_data_ptr<x_t>();
-  x_t *out_base = out.data_ptr<x_t>();
+  x_t *out_base = out.mutable_data_ptr<x_t>();
 
-  at::parallel_for(0, num_rows, /*grain_size=*/16,
-                   [&](int64_t start, int64_t end) {
-                     for (int64_t r = start; r < end; ++r) {
-                       int64_t x_off = 0;
-                       int64_t out_off = 0;
-                       int64_t rem = r;
-                       for (int64_t d = outer_ndim - 1; d >= 0; --d) {
-                         const int64_t i = rem % outer_sizes[d];
-                         rem /= outer_sizes[d];
-                         x_off += i * x_strides[d];
-                         out_off += i * out_strides[d];
-                       }
+  torch::stable::parallel_for(
+      0, num_rows, /*grain_size=*/16, [&](int64_t start, int64_t end) {
+        for (int64_t r = start; r < end; ++r) {
+          int64_t x_off = 0;
+          int64_t out_off = 0;
+          int64_t rem = r;
+          for (int64_t d = outer_ndim - 1; d >= 0; --d) {
+            const int64_t i = rem % outer_sizes[d];
+            rem /= outer_sizes[d];
+            x_off += i * x_strides[d];
+            out_off += i * out_strides[d];
+          }
 
-                       const x_t *x_row = x_base + x_off;
-                       x_t *out_row = out_base + out_off;
-                       process_row<x_t>(D, x_row, out_row, eps);
-                     }
-                   });
+          const x_t *x_row = x_base + x_off;
+          x_t *out_row = out_base + out_off;
+          process_row<x_t>(D, x_row, out_row, eps);
+        }
+      });
 }
 
 } // anonymous namespace
 
-at::Tensor zentorch_gdn_l2norm_fwd(const at::Tensor &x, double eps,
-                                   std::string zentorch_op_name) {
-  RECORD_FUNCTION("zentorch::gdn_l2norm_fwd", c10::ArrayRef<c10::IValue>({}));
+torch::stable::Tensor zentorch_gdn_l2norm_fwd(const torch::stable::Tensor &x,
+                                              double eps,
+                                              std::string zentorch_op_name) {
+  ZENTORCH_RECORD_SCOPE("zentorch::gdn_l2norm_fwd");
 
   ZENTORCH_CHECK(x.dim() >= 1, "x must have at least one dim");
   const int64_t D = x.size(-1);
@@ -82,7 +82,7 @@ at::Tensor zentorch_gdn_l2norm_fwd(const at::Tensor &x, double eps,
                  "x must be fp16, bf16, or fp32; got ", x.scalar_type());
   ZENTORCH_CHECK(x.stride(-1) == 1, "x last dim must be unit-stride");
 
-  at::Tensor out = at::empty(x.sizes(), x.options());
+  torch::stable::Tensor out = torch::stable::new_empty(x, x.sizes());
 
   int64_t num_rows = 1;
   for (int64_t d = 0; d < x.dim() - 1; ++d) {

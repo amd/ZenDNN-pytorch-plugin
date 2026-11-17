@@ -28,6 +28,15 @@ at_ops = torch.ops.aten
 _SUPPORTED_MOE_ACTIVATIONS = ("gelu", "gelu_tanh", "silu", "swigluoai")
 
 
+def zentorch_device_supported(op_name: str) -> bool:
+    """Return the zentorch ISA op named ``op_name``.
+
+    Capabilities.cpp registers ``zentorch_is_*_supported`` in both the full
+    library and the stable-ABI library, so this call works in either mode.
+    """
+    return bool(getattr(torch.ops.zentorch, op_name)())
+
+
 def fused_ffn_mode() -> int:
     """ZENTORCH_FUSED_FFN: 0 = no dense-FFN fusion, 1 = vLLM dense-MLP patch
     (default), 2 = gate/up linear + gated activation graph fusion."""

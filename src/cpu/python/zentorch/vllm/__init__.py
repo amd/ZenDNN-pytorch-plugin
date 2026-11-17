@@ -27,7 +27,11 @@ import torch
 from packaging import version as pkg_version
 
 from zentorch._logging import get_logger
-from zentorch._utils import counters, _SUPPORTED_MOE_ACTIVATIONS
+from zentorch._utils import (
+    counters,
+    _SUPPORTED_MOE_ACTIVATIONS,
+    zentorch_device_supported,
+)
 
 # Re-exported at module scope so tests can mock the Int8Tensor dispatch impl
 # (see _apply_torchao_patch); the import has no torchao dependency itself.
@@ -53,9 +57,7 @@ from zentorch.vllm._fused_mlp_patch import (  # noqa: E402, F401
 from zentorch.vllm._decoder_prefill_sdpa_patch import (  # noqa: E402, F401
     _apply_prefill_sdpa_patch,
 )
-from zentorch.vllm._sdpa_utils import (  # noqa: E402
-    zentorch_sdpa_supports_dtype,
-)
+from zentorch.vllm._sdpa_utils import zentorch_sdpa_supports_dtype  # noqa: E402
 
 logger = get_logger(__name__)
 
@@ -508,9 +510,9 @@ def register() -> str | None:
 
     # Master hardware gate: every zentorch vLLM optimization requires AVX-512.
     # Without it, return None so vLLM falls back to the stock CpuPlatform.
-    from zentorch._C import is_avx512_supported
-
-    if not is_avx512_supported():
+    # The op is registered in both libraries, so this does not import
+    # zentorch._C (that would load libzentorch.so next to libzentorch_stable.so).
+    if not zentorch_device_supported("zentorch_is_avx512_supported"):
         logger.warning(
             "[zentorch] AVX-512 not detected; zentorch optimizations are "
             "disabled. Falling back to the stock vLLM CPU platform."

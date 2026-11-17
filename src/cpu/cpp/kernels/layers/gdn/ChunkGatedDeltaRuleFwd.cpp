@@ -4,20 +4,17 @@
  ******************************************************************************/
 
 #include "../../../Utils.hpp"
+#include "GdnStableOps.hpp"
 
-#include <ATen/EmptyTensor.h>
-#include <ATen/Parallel.h>
 #include <ATen/cpu/vec/vec.h>
-#include <ATen/record_function.h>
 #include <c10/util/BFloat16.h>
 #include <c10/util/Half.h>
-#include <c10/util/Optional.h>
-#include <torch/all.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -25,17 +22,6 @@
 namespace zentorch {
 
 namespace {
-
-inline at::Tensor empty_contiguous_cpu(at::IntArrayRef sizes,
-                                       const at::TensorOptions &options) {
-  std::vector<int64_t> strides(sizes.size());
-  int64_t s = 1;
-  for (int64_t i = static_cast<int64_t>(sizes.size()) - 1; i >= 0; --i) {
-    strides[i] = s;
-    s *= sizes[i];
-  }
-  return at::detail::empty_strided_cpu(sizes, strides, options);
-}
 
 using FVec = at::vec::Vectorized<float>;
 
@@ -101,9 +87,10 @@ inline void vec_scale_inplace(float *y, float a, int64_t n) {
 }
 
 template <typename g_t>
-void run_g_cumsum(const at::Tensor &g, const at::Tensor &cu_seqlens,
-                  const at::Tensor &chunk_indices, int64_t BT,
-                  at::Tensor &g_cum, int64_t HV) {
+void run_g_cumsum(const torch::stable::Tensor &g,
+                  const torch::stable::Tensor &cu_seqlens,
+                  const torch::stable::Tensor &chunk_indices, int64_t BT,
+                  torch::stable::Tensor &g_cum, int64_t HV) {
   const int64_t NT = chunk_indices.size(0);
   const int64_t g_stride_t = g.stride(1);
   const int64_t g_stride_h = g.stride(2);
@@ -111,45 +98,46 @@ void run_g_cumsum(const at::Tensor &g, const at::Tensor &cu_seqlens,
   const int64_t out_stride_h = g_cum.stride(2);
 
   const g_t *g_base = g.const_data_ptr<g_t>();
-  float *out_base = g_cum.data_ptr<float>();
+  float *out_base = g_cum.mutable_data_ptr<float>();
   const int32_t *cu_seqlens_p = cu_seqlens.const_data_ptr<int32_t>();
   const int32_t *chunk_indices_p = chunk_indices.const_data_ptr<int32_t>();
 
-  at::parallel_for(0, NT, /*grain_size=*/1, [&](int64_t start, int64_t end) {
-    for (int64_t r = start; r < end; ++r) {
-      const int32_t seq_idx = chunk_indices_p[2 * r + 0];
-      const int32_t chunk_idx = chunk_indices_p[2 * r + 1];
-      const int64_t bos = cu_seqlens_p[seq_idx];
-      const int64_t eos = cu_seqlens_p[seq_idx + 1];
-      const int64_t cs_start = bos + chunk_idx * BT;
-      const int64_t cs_end = std::min(cs_start + BT, eos);
-      if (cs_start >= cs_end)
-        continue;
+  torch::stable::parallel_for(
+      0, NT, /*grain_size=*/1, [&](int64_t start, int64_t end) {
+        for (int64_t r = start; r < end; ++r) {
+          const int32_t seq_idx = chunk_indices_p[2 * r + 0];
+          const int32_t chunk_idx = chunk_indices_p[2 * r + 1];
+          const int64_t bos = cu_seqlens_p[seq_idx];
+          const int64_t eos = cu_seqlens_p[seq_idx + 1];
+          const int64_t cs_start = bos + chunk_idx * BT;
+          const int64_t cs_end = std::min(cs_start + BT, eos);
+          if (cs_start >= cs_end)
+            continue;
 
-      const g_t *g_seq_base = g_base + bos * g_stride_t;
-      float *out_seq_base = out_base + bos * out_stride_t;
-      const int64_t t0 = cs_start - bos;
-      const int64_t t1 = cs_end - bos;
+          const g_t *g_seq_base = g_base + bos * g_stride_t;
+          float *out_seq_base = out_base + bos * out_stride_t;
+          const int64_t t0 = cs_start - bos;
+          const int64_t t1 = cs_end - bos;
 
-      for (int64_t h = 0; h < HV; ++h) {
-        const g_t *g_ptr = g_seq_base + h * g_stride_h;
-        float *out_ptr = out_seq_base + h * out_stride_h;
-        float acc = 0.0f;
-        for (int64_t t = t0; t < t1; ++t) {
-          acc += static_cast<float>(g_ptr[t * g_stride_t]);
-          out_ptr[t * out_stride_t] = acc;
+          for (int64_t h = 0; h < HV; ++h) {
+            const g_t *g_ptr = g_seq_base + h * g_stride_h;
+            float *out_ptr = out_seq_base + h * out_stride_h;
+            float acc = 0.0f;
+            for (int64_t t = t0; t < t1; ++t) {
+              acc += static_cast<float>(g_ptr[t * g_stride_t]);
+              out_ptr[t * out_stride_t] = acc;
+            }
+          }
         }
-      }
-    }
-  });
+      });
 }
 
-void run_recompute_w_u_fused(const at::Tensor &k_f, const at::Tensor &v_f,
-                             const at::Tensor &beta_f, const at::Tensor &g_cum,
-                             const at::Tensor &cu_seqlens,
-                             const at::Tensor &chunk_indices, int64_t BT,
-                             int64_t H, int64_t r, at::Tensor &w_f,
-                             at::Tensor &u_f) {
+void run_recompute_w_u_fused(
+    const torch::stable::Tensor &k_f, const torch::stable::Tensor &v_f,
+    const torch::stable::Tensor &beta_f, const torch::stable::Tensor &g_cum,
+    const torch::stable::Tensor &cu_seqlens,
+    const torch::stable::Tensor &chunk_indices, int64_t BT, int64_t H,
+    int64_t r, torch::stable::Tensor &w_f, torch::stable::Tensor &u_f) {
   const int64_t NT = chunk_indices.size(0);
   const int32_t *cu_seqlens_p = cu_seqlens.const_data_ptr<int32_t>();
   const int32_t *ci_p = chunk_indices.const_data_ptr<int32_t>();
@@ -161,8 +149,8 @@ void run_recompute_w_u_fused(const at::Tensor &k_f, const at::Tensor &v_f,
   const float *v_base = v_f.const_data_ptr<float>();       // [1, T, H,  V]
   const float *beta_base = beta_f.const_data_ptr<float>(); // [1, T, H]
   const float *g_base = g_cum.const_data_ptr<float>();     // [1, T, H]
-  float *w_base = w_f.data_ptr<float>();                   // [1, T, H, K]
-  float *u_base = u_f.data_ptr<float>();                   // [1, T, H, V]
+  float *w_base = w_f.mutable_data_ptr<float>();           // [1, T, H, K]
+  float *u_base = u_f.mutable_data_ptr<float>();           // [1, T, H, V]
 
   const int64_t k_st = k_f.stride(1), k_sh = k_f.stride(2);
   const int64_t v_st = v_f.stride(1), v_sh = v_f.stride(2);
@@ -171,7 +159,7 @@ void run_recompute_w_u_fused(const at::Tensor &k_f, const at::Tensor &v_f,
   const int64_t w_st = w_f.stride(1), w_sh = w_f.stride(2);
   const int64_t u_st = u_f.stride(1), u_sh = u_f.stride(2);
 
-  at::parallel_for(
+  torch::stable::parallel_for(
       0, NT * H, /*grain_size=*/1, [&](int64_t begin, int64_t end) {
         for (int64_t unit = begin; unit < end; ++unit) {
           const int64_t row = unit / H;
@@ -217,15 +205,15 @@ void run_recompute_w_u_fused(const at::Tensor &k_f, const at::Tensor &v_f,
       });
 }
 
-void run_chunk_recurrent_state(const at::Tensor &k_f, const at::Tensor &w_f,
-                               const at::Tensor &u_f, const at::Tensor &g_cum,
-                               const c10::optional<at::Tensor> &initial_state_f,
-                               const at::Tensor &cu_seqlens,
-                               const at::Tensor &chunk_offsets_long, int64_t BT,
-                               int64_t H, int64_t r, int64_t V_dim,
-                               int64_t K_dim, bool output_final_state,
-                               at::Tensor &h_out_f, at::Tensor &v_new_f,
-                               at::Tensor &final_state) {
+void run_chunk_recurrent_state(
+    const torch::stable::Tensor &k_f, const torch::stable::Tensor &w_f,
+    const torch::stable::Tensor &u_f, const torch::stable::Tensor &g_cum,
+    const std::optional<torch::stable::Tensor> &initial_state_f,
+    const torch::stable::Tensor &cu_seqlens,
+    const torch::stable::Tensor &chunk_offsets_long, int64_t BT, int64_t H,
+    int64_t r, int64_t V_dim, int64_t K_dim, bool output_final_state,
+    torch::stable::Tensor &h_out_f, torch::stable::Tensor &v_new_f,
+    torch::stable::Tensor &final_state) {
   const int64_t N = cu_seqlens.size(0) - 1;
   const int32_t *cu_seqlens_p = cu_seqlens.const_data_ptr<int32_t>();
   const int64_t *co_p = chunk_offsets_long.const_data_ptr<int64_t>();
@@ -234,10 +222,11 @@ void run_chunk_recurrent_state(const at::Tensor &k_f, const at::Tensor &w_f,
   const float *w_base = w_f.const_data_ptr<float>();   // [1, T, H,  K]
   const float *u_base = u_f.const_data_ptr<float>();   // [1, T, H,  V]
   const float *g_base = g_cum.const_data_ptr<float>(); // [1, T, H]
-  float *hout_base = h_out_f.data_ptr<float>();        // [1, NT_total, H, V, K]
-  float *vnew_base = v_new_f.data_ptr<float>();        // [1, T, H, V]
-  float *fs_base =
-      output_final_state ? final_state.data_ptr<float>() : nullptr; // [N,H,V,K]
+  float *hout_base =
+      h_out_f.mutable_data_ptr<float>(); // [1, NT_total, H, V, K]
+  float *vnew_base = v_new_f.mutable_data_ptr<float>(); // [1, T, H, V]
+  float *fs_base = output_final_state ? final_state.mutable_data_ptr<float>()
+                                      : nullptr; // [N,H,V,K]
   const bool has_init =
       initial_state_f.has_value() && initial_state_f->numel() > 0;
   const float *is_base = has_init ? initial_state_f->const_data_ptr<float>()
@@ -266,79 +255,81 @@ void run_chunk_recurrent_state(const at::Tensor &k_f, const at::Tensor &w_f,
   // tuned grain_size. Deferred: perf-only change (numerically identical,
   // buffers are fully overwritten before use) but should be re-benchmarked
   // before landing.
-  at::parallel_for(0, N * H, /*grain_size=*/1, [&](int64_t begin, int64_t end) {
-    std::vector<float> state(VK);
-    std::vector<float> vcorr(BT * V_dim);
-    for (int64_t unit = begin; unit < end; ++unit) {
-      const int64_t n = unit / H;
-      const int64_t h = unit % H;
-      const int64_t kh = h / r;
-      const int64_t bos = cu_seqlens_p[n];
-      const int64_t eos = cu_seqlens_p[n + 1];
-      const int64_t boh = co_p[n];
-      const int64_t chunks_in_seq = co_p[n + 1] - boh;
+  torch::stable::parallel_for(
+      0, N * H, /*grain_size=*/1, [&](int64_t begin, int64_t end) {
+        std::vector<float> state(VK);
+        std::vector<float> vcorr(BT * V_dim);
+        for (int64_t unit = begin; unit < end; ++unit) {
+          const int64_t n = unit / H;
+          const int64_t h = unit % H;
+          const int64_t kh = h / r;
+          const int64_t bos = cu_seqlens_p[n];
+          const int64_t eos = cu_seqlens_p[n + 1];
+          const int64_t boh = co_p[n];
+          const int64_t chunks_in_seq = co_p[n + 1] - boh;
 
-      if (is_base) {
-        std::memcpy(state.data(), is_base + n * is_sn + h * is_sh,
-                    sizeof(float) * VK);
-      } else {
-        std::fill(state.begin(), state.end(), 0.0f);
-      }
+          if (is_base) {
+            std::memcpy(state.data(), is_base + n * is_sn + h * is_sh,
+                        sizeof(float) * VK);
+          } else {
+            std::fill(state.begin(), state.end(), 0.0f);
+          }
 
-      for (int64_t i_t = 0; i_t < chunks_in_seq; ++i_t) {
-        const int64_t chunk_start = bos + i_t * BT;
-        const int64_t chunk_end = std::min(chunk_start + BT, eos);
-        const int64_t BT_eff = chunk_end - chunk_start;
-        if (BT_eff <= 0)
-          continue;
+          for (int64_t i_t = 0; i_t < chunks_in_seq; ++i_t) {
+            const int64_t chunk_start = bos + i_t * BT;
+            const int64_t chunk_end = std::min(chunk_start + BT, eos);
+            const int64_t BT_eff = chunk_end - chunk_start;
+            if (BT_eff <= 0)
+              continue;
 
-        // Snapshot pre-update state into h_out[boh + i_t, h].
-        std::memcpy(hout_base + (boh + i_t) * ho_sc + h * ho_sh, state.data(),
-                    sizeof(float) * VK);
+            // Snapshot pre-update state into h_out[boh + i_t, h].
+            std::memcpy(hout_base + (boh + i_t) * ho_sc + h * ho_sh,
+                        state.data(), sizeof(float) * VK);
 
-        const float g_last =
-            g_base[(chunk_start + BT_eff - 1) * g_st + h * g_sh];
+            const float g_last =
+                g_base[(chunk_start + BT_eff - 1) * g_st + h * g_sh];
 
-        // v_corr[t, v] = u[t, v] - sum_k w[t, k] * state[v, k]
-        for (int64_t t = 0; t < BT_eff; ++t) {
-          const float *w_t = w_base + (chunk_start + t) * w_st + h * w_sh;
-          const float *u_t = u_base + (chunk_start + t) * u_st + h * u_sh;
-          float *vc_t = vcorr.data() + t * V_dim;
-          for (int64_t v = 0; v < V_dim; ++v)
-            vc_t[v] = u_t[v] - vec_dot(w_t, state.data() + v * K_dim, K_dim);
+            // v_corr[t, v] = u[t, v] - sum_k w[t, k] * state[v, k]
+            for (int64_t t = 0; t < BT_eff; ++t) {
+              const float *w_t = w_base + (chunk_start + t) * w_st + h * w_sh;
+              const float *u_t = u_base + (chunk_start + t) * u_st + h * u_sh;
+              float *vc_t = vcorr.data() + t * V_dim;
+              for (int64_t v = 0; v < V_dim; ++v)
+                vc_t[v] =
+                    u_t[v] - vec_dot(w_t, state.data() + v * K_dim, K_dim);
+            }
+
+            // Save pre-decay v_new[chunk_start + t, h] for the output stage.
+            for (int64_t t = 0; t < BT_eff; ++t) {
+              std::memcpy(vnew_base + (chunk_start + t) * vn_st + h * vn_sh,
+                          vcorr.data() + t * V_dim, sizeof(float) * V_dim);
+            }
+
+            // Per-token decay: v_corr[t, v] *= exp(g_last - g[t]).
+            for (int64_t t = 0; t < BT_eff; ++t) {
+              const float g_t = g_base[(chunk_start + t) * g_st + h * g_sh];
+              vec_scale_inplace(vcorr.data() + t * V_dim,
+                                std::exp(g_last - g_t), V_dim);
+            }
+
+            // Bulk decay: state *= exp(g_last).
+            vec_scale_inplace(state.data(), std::exp(g_last), VK);
+
+            // state[v, k] += sum_t v_corr[t, v] * k[t, k].
+            for (int64_t t = 0; t < BT_eff; ++t) {
+              const float *k_t = k_base + (chunk_start + t) * k_st + kh * k_sh;
+              const float *vc_t = vcorr.data() + t * V_dim;
+              for (int64_t v = 0; v < V_dim; ++v)
+                vec_axpy_pos(state.data() + v * K_dim, k_t, vc_t[v], K_dim);
+            }
+          }
+
+          if (fs_base) {
+            std::memcpy(fs_base + n * fs_sn + h * fs_sh, state.data(),
+                        sizeof(float) * VK);
+          }
         }
-
-        // Save pre-decay v_new[chunk_start + t, h] for the output stage.
-        for (int64_t t = 0; t < BT_eff; ++t) {
-          std::memcpy(vnew_base + (chunk_start + t) * vn_st + h * vn_sh,
-                      vcorr.data() + t * V_dim, sizeof(float) * V_dim);
-        }
-
-        // Per-token decay: v_corr[t, v] *= exp(g_last - g[t]).
-        for (int64_t t = 0; t < BT_eff; ++t) {
-          const float g_t = g_base[(chunk_start + t) * g_st + h * g_sh];
-          vec_scale_inplace(vcorr.data() + t * V_dim, std::exp(g_last - g_t),
-                            V_dim);
-        }
-
-        // Bulk decay: state *= exp(g_last).
-        vec_scale_inplace(state.data(), std::exp(g_last), VK);
-
-        // state[v, k] += sum_t v_corr[t, v] * k[t, k].
-        for (int64_t t = 0; t < BT_eff; ++t) {
-          const float *k_t = k_base + (chunk_start + t) * k_st + kh * k_sh;
-          const float *vc_t = vcorr.data() + t * V_dim;
-          for (int64_t v = 0; v < V_dim; ++v)
-            vec_axpy_pos(state.data() + v * K_dim, k_t, vc_t[v], K_dim);
-        }
-      }
-
-      if (fs_base) {
-        std::memcpy(fs_base + n * fs_sn + h * fs_sh, state.data(),
-                    sizeof(float) * VK);
-      }
-    }
-  });
+      });
 }
 
 // Stores one fp32 value into `o` (contiguous [1, T, H, V]) at byte-typed `base`
@@ -360,13 +351,16 @@ inline void store_out(void *base, c10::ScalarType out_dtype, int64_t idx,
   }
 }
 
-void run_chunk_output(const at::Tensor &q_f, const at::Tensor &k_f,
-                      const at::Tensor &v_new_f, const at::Tensor &h_out_f,
-                      const at::Tensor &g_cum, const at::Tensor &cu_seqlens,
-                      const at::Tensor &chunk_indices,
-                      const at::Tensor &chunk_offsets_long, int64_t BT,
-                      int64_t H, int64_t r, float scale_f, at::Tensor &o,
-                      c10::ScalarType out_dtype) {
+void run_chunk_output(const torch::stable::Tensor &q_f,
+                      const torch::stable::Tensor &k_f,
+                      const torch::stable::Tensor &v_new_f,
+                      const torch::stable::Tensor &h_out_f,
+                      const torch::stable::Tensor &g_cum,
+                      const torch::stable::Tensor &cu_seqlens,
+                      const torch::stable::Tensor &chunk_indices,
+                      const torch::stable::Tensor &chunk_offsets_long,
+                      int64_t BT, int64_t H, int64_t r, float scale_f,
+                      torch::stable::Tensor &o, c10::ScalarType out_dtype) {
   const int64_t NT = chunk_indices.size(0);
   const int32_t *cu_seqlens_p = cu_seqlens.const_data_ptr<int32_t>();
   const int32_t *ci_p = chunk_indices.const_data_ptr<int32_t>();
@@ -401,7 +395,7 @@ void run_chunk_output(const at::Tensor &q_f, const at::Tensor &k_f,
   // grain_size. Deferred: this is a perf-only change (numerically identical,
   // buffers are fully overwritten before use) but should be re-benchmarked
   // before landing.
-  at::parallel_for(
+  torch::stable::parallel_for(
       0, NT * H, /*grain_size=*/1, [&](int64_t begin, int64_t end) {
         std::vector<float> A(BT * BT);
         std::vector<float> expg(BT);
@@ -463,15 +457,17 @@ void run_chunk_output(const at::Tensor &q_f, const at::Tensor &k_f,
 
 } // namespace
 
-std::tuple<at::Tensor, at::Tensor> zentorch_gdn_chunk_gated_delta_rule_fwd(
-    const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
-    const at::Tensor &g, const at::Tensor &beta, double scale,
-    const c10::optional<at::Tensor> &initial_state, bool output_final_state,
-    int64_t chunk_size, const at::Tensor &cu_seqlens,
-    const at::Tensor &chunk_indices, const at::Tensor &chunk_offsets,
-    std::string zentorch_op_name) {
-  RECORD_FUNCTION("zentorch::gdn_chunk_gated_delta_rule_fwd",
-                  c10::ArrayRef<c10::IValue>({}));
+std::tuple<torch::stable::Tensor, torch::stable::Tensor>
+zentorch_gdn_chunk_gated_delta_rule_fwd(
+    const torch::stable::Tensor &q, const torch::stable::Tensor &k,
+    const torch::stable::Tensor &v, const torch::stable::Tensor &g,
+    const torch::stable::Tensor &beta, double scale,
+    const std::optional<torch::stable::Tensor> &initial_state,
+    bool output_final_state, int64_t chunk_size,
+    const torch::stable::Tensor &cu_seqlens,
+    const torch::stable::Tensor &chunk_indices,
+    const torch::stable::Tensor &chunk_offsets, std::string zentorch_op_name) {
+  ZENTORCH_RECORD_SCOPE("zentorch::gdn_chunk_gated_delta_rule_fwd");
 
   ZENTORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4,
                  "q/k/v must be 4-D");
@@ -545,32 +541,33 @@ std::tuple<at::Tensor, at::Tensor> zentorch_gdn_chunk_gated_delta_rule_fwd(
                    initial_state->scalar_type());
   }
 
-  const auto fp32_options = k.options().dtype(c10::kFloat);
-  at::Tensor o = empty_contiguous_cpu({B, T, H, V_dim}, v.options());
-  at::Tensor final_state =
+  torch::stable::Tensor o = torch::stable::new_empty(v, {B, T, H, V_dim});
+  torch::stable::Tensor final_state =
       output_final_state
-          ? empty_contiguous_cpu({N, H, V_dim, K_dim}, fp32_options)
-          : at::detail::empty_strided_cpu({0}, {1}, fp32_options);
+          ? torch::stable::new_empty(k, {N, H, V_dim, K_dim}, c10::kFloat)
+          : torch::stable::new_empty(k, {0}, c10::kFloat);
 
   if (NT == 0 || H == 0 || T == 0) {
-    o.zero_();
+    torch::stable::zero_(o);
     if (output_final_state) {
       if (initial_state.has_value() && initial_state->numel() > 0) {
-        final_state.copy_(initial_state.value());
+        torch::stable::copy_(final_state, initial_state.value());
       } else {
-        final_state.zero_();
+        torch::stable::zero_(final_state);
       }
     }
     return std::make_tuple(o, final_state);
   }
 
-  const auto g_fp32_options = g.options().dtype(c10::kFloat);
-  const auto v_fp32_options = v.options().dtype(c10::kFloat);
-  at::Tensor g_cum = empty_contiguous_cpu({B, T, H}, g_fp32_options);
-  at::Tensor w_f = empty_contiguous_cpu({B, T, H, K_dim}, fp32_options);
-  at::Tensor u_f = empty_contiguous_cpu({B, T, H, V_dim}, v_fp32_options);
+  torch::stable::Tensor g_cum =
+      torch::stable::new_empty(g, {B, T, H}, c10::kFloat);
+  torch::stable::Tensor w_f =
+      torch::stable::new_empty(k, {B, T, H, K_dim}, c10::kFloat);
+  torch::stable::Tensor u_f =
+      torch::stable::new_empty(v, {B, T, H, V_dim}, c10::kFloat);
 
-  at::Tensor chunk_offsets_long = chunk_offsets.to(at::kLong).contiguous();
+  torch::stable::Tensor chunk_offsets_long = torch::stable::contiguous(
+      torch::stable::to(chunk_offsets, c10::ScalarType::Long));
   const int64_t *co_p = chunk_offsets_long.const_data_ptr<int64_t>();
   const int64_t NT_total = co_p[N];
 
@@ -582,9 +579,10 @@ std::tuple<at::Tensor, at::Tensor> zentorch_gdn_chunk_gated_delta_rule_fwd(
   ZENTORCH_CHECK(NT == NT_total, "chunk_indices.size(0)=", NT,
                  " must equal chunk_offsets[-1]=", NT_total);
 
-  at::Tensor h_out_f =
-      empty_contiguous_cpu({B, NT_total, H, V_dim, K_dim}, fp32_options);
-  at::Tensor v_new_f = empty_contiguous_cpu({B, T, H, V_dim}, v_fp32_options);
+  torch::stable::Tensor h_out_f =
+      torch::stable::new_empty(k, {B, NT_total, H, V_dim, K_dim}, c10::kFloat);
+  torch::stable::Tensor v_new_f =
+      torch::stable::new_empty(v, {B, T, H, V_dim}, c10::kFloat);
 
   const auto g_dt = g.scalar_type();
   if (g_dt == c10::ScalarType::Float) {
@@ -600,20 +598,23 @@ std::tuple<at::Tensor, at::Tensor> zentorch_gdn_chunk_gated_delta_rule_fwd(
     ZENTORCH_CHECK(false, "g must be fp16, bf16, or fp32; got ", g_dt);
   }
 
-  at::Tensor k_f = k.to(c10::kFloat).contiguous();
-  at::Tensor v_f = v.to(c10::kFloat).contiguous();
-  at::Tensor beta_f = beta.to(c10::kFloat).contiguous();
-  at::Tensor q_f = q.to(c10::kFloat).contiguous();
-  c10::optional<at::Tensor> initial_state_f;
+  torch::stable::Tensor k_f =
+      torch::stable::contiguous(torch::stable::to(k, c10::kFloat));
+  torch::stable::Tensor v_f =
+      torch::stable::contiguous(torch::stable::to(v, c10::kFloat));
+  torch::stable::Tensor beta_f =
+      torch::stable::contiguous(torch::stable::to(beta, c10::kFloat));
+  torch::stable::Tensor q_f =
+      torch::stable::contiguous(torch::stable::to(q, c10::kFloat));
+  std::optional<torch::stable::Tensor> initial_state_f;
   if (initial_state.has_value() && initial_state->numel() > 0) {
     // Force contiguity: run_chunk_recurrent_state memcpy's VK = V_dim*K_dim
     // floats as one contiguous block (strides are only tracked for the outer
     // N/H dims), so a non-contiguous initial_state would be read with the wrong
     // layout and corrupt the recurrence. contiguous() is a no-op when already
     // contiguous; the tensor is read-only here, so a copy is harmless.
-    initial_state_f = (initial_state->scalar_type() == c10::ScalarType::Float)
-                          ? initial_state->contiguous()
-                          : initial_state->to(c10::kFloat).contiguous();
+    initial_state_f = torch::stable::contiguous(
+        torch::stable::to(*initial_state, c10::kFloat));
   }
 
   run_recompute_w_u_fused(k_f, v_f, beta_f, g_cum, cu_seqlens, chunk_indices,

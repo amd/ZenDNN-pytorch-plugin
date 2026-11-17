@@ -4,17 +4,16 @@
  ******************************************************************************/
 
 #include "../../../Utils.hpp"
+#include "GdnStableOps.hpp"
 
-#include <ATen/Parallel.h>
-#include <ATen/record_function.h>
 #include <c10/util/BFloat16.h>
 #include <c10/util/Half.h>
-#include <torch/all.h>
 
 #include <immintrin.h>
 
 #include <cmath>
 #include <cstring>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -262,11 +261,14 @@ compute_one_pair(int64_t hv, int64_t H, int64_t V, int64_t K, int64_t r,
 }
 
 template <typename model_t, typename state_t>
-void run_dispatched(const at::Tensor &mixed_qkv, const at::Tensor &a,
-                    const at::Tensor &b, const at::Tensor &A_log,
-                    const at::Tensor &dt_bias, double scale,
-                    at::Tensor &initial_state, at::Tensor &out,
-                    const at::Tensor &ssm_state_indices,
+void run_dispatched(const torch::stable::Tensor &mixed_qkv,
+                    const torch::stable::Tensor &a,
+                    const torch::stable::Tensor &b,
+                    const torch::stable::Tensor &A_log,
+                    const torch::stable::Tensor &dt_bias, double scale,
+                    torch::stable::Tensor &initial_state,
+                    torch::stable::Tensor &out,
+                    const torch::stable::Tensor &ssm_state_indices,
                     bool use_qk_l2norm_in_kernel, int64_t B, int64_t HV,
                     int64_t V, int64_t K, int64_t H, int64_t r) {
   const int64_t mqkv_stride0 = mixed_qkv.stride(0);
@@ -285,13 +287,13 @@ void run_dispatched(const at::Tensor &mixed_qkv, const at::Tensor &a,
   const float *A_log_p = A_log.const_data_ptr<float>();
   const float *dt_bias_p = dt_bias.const_data_ptr<float>();
   const int32_t *slot_p = ssm_state_indices.const_data_ptr<int32_t>();
-  state_t *state_base = initial_state.data_ptr<state_t>();
-  model_t *out_base = out.data_ptr<model_t>();
+  state_t *state_base = initial_state.mutable_data_ptr<state_t>();
+  model_t *out_base = out.mutable_data_ptr<model_t>();
   const float scale_f = static_cast<float>(scale);
 
   const int64_t total_pairs = B * HV;
 
-  at::parallel_for(
+  torch::stable::parallel_for(
       0, total_pairs, /*grain_size=*/1, [&](int64_t start, int64_t end) {
         std::vector<float> state_ws(static_cast<size_t>(V) * K);
         std::vector<float> q_ws(K);
@@ -330,11 +332,14 @@ void run_dispatched(const at::Tensor &mixed_qkv, const at::Tensor &a,
       });
 }
 
-void dispatch_dtypes(const at::Tensor &mixed_qkv, const at::Tensor &a,
-                     const at::Tensor &b, const at::Tensor &A_log,
-                     const at::Tensor &dt_bias, double scale,
-                     at::Tensor &initial_state, at::Tensor &out,
-                     const at::Tensor &ssm_state_indices,
+void dispatch_dtypes(const torch::stable::Tensor &mixed_qkv,
+                     const torch::stable::Tensor &a,
+                     const torch::stable::Tensor &b,
+                     const torch::stable::Tensor &A_log,
+                     const torch::stable::Tensor &dt_bias, double scale,
+                     torch::stable::Tensor &initial_state,
+                     torch::stable::Tensor &out,
+                     const torch::stable::Tensor &ssm_state_indices,
                      bool use_qk_l2norm_in_kernel, int64_t B, int64_t HV,
                      int64_t V, int64_t K, int64_t H, int64_t r) {
   const auto model_dt = mixed_qkv.scalar_type();
@@ -377,14 +382,14 @@ void dispatch_dtypes(const at::Tensor &mixed_qkv, const at::Tensor &a,
 } // anonymous namespace
 
 void zentorch_gdn_fused_recurrent_gated_delta_rule_packed_decode(
-    const at::Tensor &mixed_qkv, const at::Tensor &a, const at::Tensor &b,
-    const at::Tensor &A_log, const at::Tensor &dt_bias, double scale,
-    at::Tensor &initial_state, at::Tensor &out,
-    const at::Tensor &ssm_state_indices, bool use_qk_l2norm_in_kernel,
-    std::string zentorch_op_name) {
-  RECORD_FUNCTION(
-      "zentorch::gdn_fused_recurrent_gated_delta_rule_packed_decode",
-      c10::ArrayRef<c10::IValue>({}));
+    const torch::stable::Tensor &mixed_qkv, const torch::stable::Tensor &a,
+    const torch::stable::Tensor &b, const torch::stable::Tensor &A_log,
+    const torch::stable::Tensor &dt_bias, double scale,
+    torch::stable::Tensor &initial_state, torch::stable::Tensor &out,
+    const torch::stable::Tensor &ssm_state_indices,
+    bool use_qk_l2norm_in_kernel, std::string zentorch_op_name) {
+  ZENTORCH_RECORD_SCOPE(
+      "zentorch::gdn_fused_recurrent_gated_delta_rule_packed_decode");
 
   ZENTORCH_CHECK(mixed_qkv.dim() == 2, "mixed_qkv must be 2-D (B, qkv_dim)");
   ZENTORCH_CHECK(a.dim() == 2 && b.dim() == 2, "a and b must be 2-D (B, HV)");
@@ -455,8 +460,9 @@ void zentorch_gdn_fused_recurrent_gated_delta_rule_packed_decode(
     return;
   }
 
-  const at::Tensor A_log_f = A_log.to(c10::kFloat);
-  const at::Tensor dt_bias_f = dt_bias.to(c10::kFloat);
+  const torch::stable::Tensor A_log_f = torch::stable::to(A_log, c10::kFloat);
+  const torch::stable::Tensor dt_bias_f =
+      torch::stable::to(dt_bias, c10::kFloat);
 
   dispatch_dtypes(mixed_qkv, a, b, A_log_f, dt_bias_f, scale, initial_state,
                   out, ssm_state_indices, use_qk_l2norm_in_kernel, B, HV, V, K,

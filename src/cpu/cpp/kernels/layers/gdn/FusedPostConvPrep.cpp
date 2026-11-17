@@ -4,13 +4,7 @@
  ******************************************************************************/
 
 #include "../../../Utils.hpp"
-
-#include <ATen/ops/exp.h>
-#include <ATen/ops/rsqrt.h>
-#include <ATen/ops/sigmoid.h>
-#include <ATen/ops/softplus.h>
-#include <ATen/record_function.h>
-#include <torch/all.h>
+#include "GdnStableOps.hpp"
 
 #include <string>
 #include <tuple>
@@ -20,14 +14,15 @@ namespace zentorch {
 constexpr double kL2NormEps = 1e-6;
 constexpr double kSoftplusThreshold = 20.0;
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor,
+           torch::stable::Tensor, torch::stable::Tensor>
 zentorch_gdn_fused_post_conv_prep(
-    const at::Tensor &conv_output, const at::Tensor &a, const at::Tensor &b,
-    const at::Tensor &A_log, const at::Tensor &dt_bias, int64_t num_k_heads,
+    const torch::stable::Tensor &conv_output, const torch::stable::Tensor &a,
+    const torch::stable::Tensor &b, const torch::stable::Tensor &A_log,
+    const torch::stable::Tensor &dt_bias, int64_t num_k_heads,
     int64_t head_k_dim, int64_t head_v_dim, bool apply_l2norm,
     bool output_g_exp, std::string zentorch_op_name) {
-  RECORD_FUNCTION("zentorch::gdn_fused_post_conv_prep",
-                  c10::ArrayRef<c10::IValue>({}));
+  ZENTORCH_RECORD_SCOPE("zentorch::gdn_fused_post_conv_prep");
 
   ZENTORCH_CHECK(
       conv_output.dim() == 2,
@@ -64,52 +59,53 @@ zentorch_gdn_fused_post_conv_prep(
   const auto model_dtype = conv_output.scalar_type();
 
   if (L == 0) {
-    auto opts_model = conv_output.options();
-    auto opts_fp32 = conv_output.options().dtype(c10::kFloat);
     return std::make_tuple(
-        at::empty({0, H, K}, opts_model), at::empty({0, H, K}, opts_model),
-        at::empty({0, HV, V}, opts_model), at::empty({0, HV}, opts_fp32),
-        at::empty({0, HV}, opts_fp32));
+        torch::stable::new_empty(conv_output, {0, H, K}),
+        torch::stable::new_empty(conv_output, {0, H, K}),
+        torch::stable::new_empty(conv_output, {0, HV, V}),
+        torch::stable::new_empty(conv_output, {0, HV}, c10::kFloat),
+        torch::stable::new_empty(conv_output, {0, HV}, c10::kFloat));
   }
 
-  at::Tensor q_view = conv_output.narrow(1, 0, H * K).view({L, H, K});
-  at::Tensor k_view = conv_output.narrow(1, H * K, H * K).view({L, H, K});
-  at::Tensor v_view = conv_output.narrow(1, 2 * H * K, HV * V).view({L, HV, V});
+  torch::stable::Tensor q_view =
+      torch::stable::view(gdn::narrow(conv_output, 1, 0, H * K), {L, H, K});
+  torch::stable::Tensor k_view =
+      torch::stable::view(gdn::narrow(conv_output, 1, H * K, H * K), {L, H, K});
+  torch::stable::Tensor v_view = torch::stable::view(
+      gdn::narrow(conv_output, 1, 2 * H * K, HV * V), {L, HV, V});
 
-  at::Tensor q;
-  at::Tensor k;
+  torch::stable::Tensor q;
+  torch::stable::Tensor k;
   if (apply_l2norm) {
-    at::Tensor q_f = q_view.to(c10::kFloat);
-    at::Tensor k_f = k_view.to(c10::kFloat);
-    at::Tensor q_inv =
-        at::rsqrt(q_f.pow(2).sum(/*dim=*/-1, /*keepdim=*/true) + kL2NormEps);
-    at::Tensor k_inv =
-        at::rsqrt(k_f.pow(2).sum(/*dim=*/-1, /*keepdim=*/true) + kL2NormEps);
-    q = (q_f * q_inv).to(model_dtype);
-    k = (k_f * k_inv).to(model_dtype);
+    torch::stable::Tensor q_f = torch::stable::to(q_view, c10::kFloat);
+    torch::stable::Tensor k_f = torch::stable::to(k_view, c10::kFloat);
+    q = torch::stable::to(gdn::l2_normalize_last(q_f, kL2NormEps), model_dtype);
+    k = torch::stable::to(gdn::l2_normalize_last(k_f, kL2NormEps), model_dtype);
   } else {
-    q = q_view.to(c10::kFloat).to(model_dtype);
-    k = k_view.to(c10::kFloat).to(model_dtype);
+    q = torch::stable::to(torch::stable::to(q_view, c10::kFloat), model_dtype);
+    k = torch::stable::to(torch::stable::to(k_view, c10::kFloat), model_dtype);
   }
 
-  at::Tensor v = v_view.contiguous();
-  q = q.contiguous();
-  k = k.contiguous();
+  torch::stable::Tensor v = torch::stable::contiguous(v_view);
+  q = torch::stable::contiguous(q);
+  k = torch::stable::contiguous(k);
 
-  at::Tensor a_f = a.to(c10::kFloat);
-  at::Tensor b_f = b.to(c10::kFloat);
-  at::Tensor A_log_f = A_log.to(c10::kFloat);
-  at::Tensor dt_bias_f = dt_bias.to(c10::kFloat);
+  torch::stable::Tensor a_f = torch::stable::to(a, c10::kFloat);
+  torch::stable::Tensor b_f = torch::stable::to(b, c10::kFloat);
+  torch::stable::Tensor A_log_f = torch::stable::to(A_log, c10::kFloat);
+  torch::stable::Tensor dt_bias_f = torch::stable::to(dt_bias, c10::kFloat);
 
-  at::Tensor sp = at::softplus(a_f + dt_bias_f, /*beta=*/1.0,
-                               /*threshold=*/kSoftplusThreshold);
-  at::Tensor g = -at::exp(A_log_f) * sp;
+  torch::stable::Tensor sp =
+      gdn::softplus(gdn::add(a_f, dt_bias_f), /*beta=*/1.0,
+                    /*threshold=*/kSoftplusThreshold);
+  torch::stable::Tensor g = gdn::mul(gdn::neg(gdn::exp(A_log_f)), sp);
   if (output_g_exp) {
-    g = at::exp(g);
+    g = gdn::exp(g);
   }
-  at::Tensor beta = at::sigmoid(b_f);
+  torch::stable::Tensor beta = gdn::sigmoid(b_f);
 
-  return std::make_tuple(q, k, v, g.contiguous(), beta.contiguous());
+  return std::make_tuple(q, k, v, torch::stable::contiguous(g),
+                         torch::stable::contiguous(beta));
 }
 
 } // namespace zentorch

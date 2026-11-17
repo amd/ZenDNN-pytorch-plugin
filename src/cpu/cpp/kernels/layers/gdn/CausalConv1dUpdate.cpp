@@ -4,25 +4,36 @@
  ******************************************************************************/
 
 #include "../../../Utils.hpp"
+#include "GdnStableOps.hpp"
 
-#include <ATen/ops/cat.h>
-#include <ATen/ops/conv1d.h>
-#include <ATen/ops/silu.h>
-#include <ATen/record_function.h>
-#include <c10/util/Optional.h>
-#include <torch/all.h>
-
+#include <cstdint>
+#include <cstring>
+#include <optional>
 #include <string>
+#include <vector>
 
 namespace zentorch {
 
-at::Tensor zentorch_gdn_causal_conv1d_update(
-    const at::Tensor &x, at::Tensor &conv_state, const at::Tensor &weight,
-    const c10::optional<at::Tensor> &bias, std::string activation,
-    const at::Tensor &conv_state_indices, int64_t null_block_id,
+namespace {
+
+torch::stable::Tensor long_tensor_like(const torch::stable::Tensor &like,
+                                       const std::vector<int64_t> &values) {
+  torch::stable::Tensor t = torch::stable::new_empty(
+      like, {static_cast<int64_t>(values.size())}, c10::ScalarType::Long);
+  std::memcpy(t.mutable_data_ptr<int64_t>(), values.data(),
+              values.size() * sizeof(int64_t));
+  return t;
+}
+
+} // namespace
+
+torch::stable::Tensor zentorch_gdn_causal_conv1d_update(
+    const torch::stable::Tensor &x, torch::stable::Tensor &conv_state,
+    const torch::stable::Tensor &weight,
+    const std::optional<torch::stable::Tensor> &bias, std::string activation,
+    const torch::stable::Tensor &conv_state_indices, int64_t null_block_id,
     int64_t pad_slot_id, std::string zentorch_op_name) {
-  RECORD_FUNCTION("zentorch::gdn_causal_conv1d_update",
-                  c10::ArrayRef<c10::IValue>({}));
+  ZENTORCH_RECORD_SCOPE("zentorch::gdn_causal_conv1d_update");
 
   ZENTORCH_CHECK(x.dim() == 2 || x.dim() == 3,
                  "x must be 2-D (batch, dim) or 3-D (batch, dim, seqlen)");
@@ -80,61 +91,66 @@ at::Tensor zentorch_gdn_causal_conv1d_update(
   const auto out_dtype = x.scalar_type();
 
   // Clone x_3d in compute_dtype so skipped slots retain original x values.
-  at::Tensor x_3d = is_2d ? x.unsqueeze(-1) : x;
-  at::Tensor out_3d = x_3d.to(compute_dtype).clone();
+  torch::stable::Tensor x_3d = is_2d ? torch::stable::unsqueeze(x, 2) : x;
+  torch::stable::Tensor out_3d =
+      torch::stable::clone(torch::stable::to(x_3d, compute_dtype));
 
-  at::Tensor null_t =
-      at::scalar_tensor(null_block_id, conv_state_indices.options());
-  at::Tensor pad_t =
-      at::scalar_tensor(pad_slot_id, conv_state_indices.options());
-  at::Tensor valid_mask =
-      conv_state_indices.ne(null_t).logical_and(conv_state_indices.ne(pad_t));
-
-  if (!valid_mask.any().item<bool>()) {
-    at::Tensor out = is_2d ? out_3d.squeeze(-1) : out_3d;
-    return out.to(out_dtype);
+  // Rows whose slot is neither the null block nor padding, and their slots.
+  torch::stable::Tensor csi_long = torch::stable::contiguous(
+      torch::stable::to(conv_state_indices, c10::ScalarType::Long));
+  const int64_t *csi_p = csi_long.const_data_ptr<int64_t>();
+  std::vector<int64_t> valid_rows;
+  std::vector<int64_t> valid_slots;
+  for (int64_t b = 0; b < batch; ++b) {
+    if (csi_p[b] != null_block_id && csi_p[b] != pad_slot_id) {
+      valid_rows.push_back(b);
+      valid_slots.push_back(csi_p[b]);
+    }
   }
 
-  at::Tensor valid_slots =
-      conv_state_indices.masked_select(valid_mask).to(at::kLong);
-  at::Tensor selected_x = x_3d.index({valid_mask}).to(compute_dtype);
+  if (valid_rows.empty()) {
+    torch::stable::Tensor out =
+        is_2d ? torch::stable::squeeze(out_3d, 2) : out_3d;
+    return torch::stable::to(out, out_dtype);
+  }
 
-  at::Tensor state_used =
-      conv_state
-          .index({valid_slots, at::indexing::Slice(),
-                  at::indexing::Slice(-state_len, c10::nullopt)})
-          .to(compute_dtype);
+  torch::stable::Tensor rows_t = long_tensor_like(csi_long, valid_rows);
+  torch::stable::Tensor slots_t = long_tensor_like(csi_long, valid_slots);
 
-  at::Tensor padded = at::cat({state_used, selected_x}, /*dim=*/-1);
+  const int64_t state_off = conv_state.size(2) - state_len;
+  torch::stable::Tensor conv_state_tail =
+      gdn::narrow(conv_state, 2, state_off, state_len);
 
-  at::Tensor weight_for_conv = weight.unsqueeze(1).to(compute_dtype);
-  c10::optional<at::Tensor> bias_compute;
+  torch::stable::Tensor selected_x = torch::stable::to(
+      torch::stable::index_select(x_3d, 0, rows_t), compute_dtype);
+  torch::stable::Tensor state_used = torch::stable::to(
+      torch::stable::index_select(conv_state_tail, 0, slots_t), compute_dtype);
+
+  torch::stable::Tensor padded = gdn::cat({state_used, selected_x}, /*dim=*/2);
+
+  torch::stable::Tensor weight_for_conv =
+      torch::stable::to(torch::stable::unsqueeze(weight, 1), compute_dtype);
+  std::optional<torch::stable::Tensor> bias_compute;
   if (bias.has_value()) {
-    bias_compute = bias->to(compute_dtype);
+    bias_compute = torch::stable::to(*bias, compute_dtype);
   }
-  // Explicit `at::IntArrayRef{...}` so g++ picks the IntArrayRef overload
-  // (the bare `0` literal is ambiguous with the string_view overload).
-  at::Tensor out_valid = at::conv1d(padded, weight_for_conv, bias_compute,
-                                    /*stride=*/at::IntArrayRef{1},
-                                    /*padding=*/at::IntArrayRef{0},
-                                    /*dilation=*/at::IntArrayRef{1},
-                                    /*groups=*/dim);
+  torch::stable::Tensor out_valid =
+      gdn::conv1d(padded, weight_for_conv, bias_compute, /*groups=*/dim);
 
   if (is_silu) {
-    out_valid = at::silu(out_valid);
+    out_valid = gdn::silu(out_valid);
   }
 
-  out_3d.index_put_({valid_mask}, out_valid);
+  gdn::index_copy_(out_3d, 0, rows_t, out_valid);
 
-  at::Tensor new_state =
-      padded.index({at::indexing::Slice(), at::indexing::Slice(),
-                    at::indexing::Slice(-state_len, c10::nullopt)});
-  conv_state.index_put_({valid_slots, at::indexing::Slice(),
-                         at::indexing::Slice(-state_len, c10::nullopt)},
-                        new_state.to(conv_state.scalar_type()));
+  torch::stable::Tensor new_state =
+      gdn::narrow(padded, 2, padded.size(2) - state_len, state_len);
+  gdn::index_copy_(conv_state_tail, 0, slots_t,
+                   torch::stable::to(new_state, conv_state.scalar_type()));
 
-  at::Tensor out = is_2d ? out_3d.squeeze(-1) : out_3d;
-  return out.to(out_dtype);
+  torch::stable::Tensor out =
+      is_2d ? torch::stable::squeeze(out_3d, 2) : out_3d;
+  return torch::stable::to(out, out_dtype);
 }
 
 } // namespace zentorch

@@ -4,11 +4,7 @@
  ******************************************************************************/
 
 #include "../../../Utils.hpp"
-
-#include <ATen/ops/exp.h>
-#include <ATen/ops/matmul.h>
-#include <ATen/record_function.h>
-#include <torch/all.h>
+#include "GdnStableOps.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -17,13 +13,13 @@
 
 namespace zentorch {
 
-std::tuple<at::Tensor, at::Tensor> zentorch_gdn_recompute_w_u_fwd(
-    const at::Tensor &k, const at::Tensor &v, const at::Tensor &beta,
-    const at::Tensor &g_cumsum, const at::Tensor &A,
-    const at::Tensor &cu_seqlens, const at::Tensor &chunk_indices,
-    std::string zentorch_op_name) {
-  RECORD_FUNCTION("zentorch::gdn_recompute_w_u_fwd",
-                  c10::ArrayRef<c10::IValue>({}));
+std::tuple<torch::stable::Tensor, torch::stable::Tensor>
+zentorch_gdn_recompute_w_u_fwd(
+    const torch::stable::Tensor &k, const torch::stable::Tensor &v,
+    const torch::stable::Tensor &beta, const torch::stable::Tensor &g_cumsum,
+    const torch::stable::Tensor &A, const torch::stable::Tensor &cu_seqlens,
+    const torch::stable::Tensor &chunk_indices, std::string zentorch_op_name) {
+  ZENTORCH_RECORD_SCOPE("zentorch::gdn_recompute_w_u_fwd");
 
   ZENTORCH_CHECK(k.dim() == 4 && v.dim() == 4 && A.dim() == 4 &&
                      beta.dim() == 3 && g_cumsum.dim() == 3,
@@ -70,16 +66,23 @@ std::tuple<at::Tensor, at::Tensor> zentorch_gdn_recompute_w_u_fwd(
 
   const int64_t NT = chunk_indices.size(0);
 
-  at::Tensor w = at::zeros({B, T, H, K_dim}, k.options());
-  at::Tensor u = at::zeros({B, T, H, V_dim}, v.options());
+  torch::stable::Tensor w = torch::stable::new_zeros(k, {B, T, H, K_dim});
+  torch::stable::Tensor u = torch::stable::new_zeros(v, {B, T, H, V_dim});
   if (NT == 0 || H == 0 || T == 0)
     return std::make_tuple(w, u);
 
-  at::Tensor k_f = k.to(c10::kFloat);
-  at::Tensor v_f = v.to(c10::kFloat);
-  at::Tensor beta_f = beta.to(c10::kFloat);
-  at::Tensor g_f = g_cumsum.to(c10::kFloat);
-  at::Tensor A_f = A.to(c10::kFloat);
+  torch::stable::Tensor k_f = torch::stable::to(k, c10::kFloat);
+  torch::stable::Tensor v_f = torch::stable::to(v, c10::kFloat);
+  torch::stable::Tensor beta_f = torch::stable::to(beta, c10::kFloat);
+  torch::stable::Tensor g_f = torch::stable::to(g_cumsum, c10::kFloat);
+  torch::stable::Tensor A_f = torch::stable::to(A, c10::kFloat);
+
+  // t[0, start:start+len, head] for a (1, T, heads, ...) tensor.
+  auto block = [](const torch::stable::Tensor &t, int64_t start, int64_t len,
+                  int64_t head) {
+    return torch::stable::select(
+        gdn::narrow(torch::stable::select(t, 0, 0), 0, start, len), 1, head);
+  };
 
   const int32_t *cu_seqlens_p = cu_seqlens.const_data_ptr<int32_t>();
   const int32_t *chunk_indices_p = chunk_indices.const_data_ptr<int32_t>();
@@ -98,30 +101,26 @@ std::tuple<at::Tensor, at::Tensor> zentorch_gdn_recompute_w_u_fwd(
     for (int64_t h = 0; h < H; ++h) {
       const int64_t kh = h / r;
 
-      at::Tensor A_block = A_f.select(0, 0)
-                               .narrow(0, cs_start, BT_eff)
-                               .select(1, h)
-                               .narrow(-1, 0, BT_eff);
-      at::Tensor v_block =
-          v_f.select(0, 0).narrow(0, cs_start, BT_eff).select(1, h);
-      at::Tensor k_block =
-          k_f.select(0, 0).narrow(0, cs_start, BT_eff).select(1, kh);
-      at::Tensor beta_block =
-          beta_f.select(0, 0).narrow(0, cs_start, BT_eff).select(1, h);
-      at::Tensor g_block =
-          g_f.select(0, 0).narrow(0, cs_start, BT_eff).select(1, h);
+      torch::stable::Tensor A_block =
+          gdn::narrow(block(A_f, cs_start, BT_eff, h), 1, 0, BT_eff);
+      torch::stable::Tensor v_block = block(v_f, cs_start, BT_eff, h);
+      torch::stable::Tensor k_block = block(k_f, cs_start, BT_eff, kh);
+      torch::stable::Tensor beta_block = block(beta_f, cs_start, BT_eff, h);
+      torch::stable::Tensor g_block = block(g_f, cs_start, BT_eff, h);
+      torch::stable::Tensor beta_col = torch::stable::unsqueeze(beta_block, 1);
 
       // u = A @ (β · v)
-      at::Tensor vb = v_block * beta_block.unsqueeze(-1);
-      at::Tensor u_block = at::matmul(A_block, vb);
+      torch::stable::Tensor vb = gdn::mul(v_block, beta_col);
+      torch::stable::Tensor u_block = torch::stable::matmul(A_block, vb);
 
       // w = A @ (β · exp(g) · k)
-      at::Tensor kb =
-          k_block * beta_block.unsqueeze(-1) * at::exp(g_block).unsqueeze(-1);
-      at::Tensor w_block = at::matmul(A_block, kb);
+      torch::stable::Tensor kb =
+          gdn::mul(gdn::mul(k_block, beta_col),
+                   torch::stable::unsqueeze(gdn::exp(g_block), 1));
+      torch::stable::Tensor w_block = torch::stable::matmul(A_block, kb);
 
-      u.select(0, 0).narrow(0, cs_start, BT_eff).select(1, h).copy_(u_block);
-      w.select(0, 0).narrow(0, cs_start, BT_eff).select(1, h).copy_(w_block);
+      gdn::copy_(block(u, cs_start, BT_eff, h), u_block);
+      gdn::copy_(block(w, cs_start, BT_eff, h), w_block);
     }
   }
 

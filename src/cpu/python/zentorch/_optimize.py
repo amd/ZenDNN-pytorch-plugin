@@ -37,7 +37,11 @@ from ._qop_replacement import replace_with_zentorch_qops
 from ._unary_fusions import zentorch_unary_post_op_fusions
 from ._unary_binary_fusions import zentorch_unary_binary_post_op_fusions
 from ._binary_binary_fusions import zentorch_binary_binary_post_op_fusions
-from ._utils import _is_used_by_zentorch_qlinear, fused_ffn_mode
+from ._utils import (
+    _is_used_by_zentorch_qlinear,
+    fused_ffn_mode,
+    zentorch_device_supported,
+)
 
 # make a logger for this file
 logger = get_logger(__name__)
@@ -77,12 +81,7 @@ def constant_fold_full_ops(graph):
 
 
 def _avx512_supported() -> bool:
-    import zentorch
-    if zentorch.__stable_abi_only__:
-        return bool(torch.ops.zentorch.zentorch_is_avx512_supported())
-
-    import zentorch._C
-    return bool(zentorch._C.is_avx512_supported())
+    return zentorch_device_supported("zentorch_is_avx512_supported")
 
 
 def optimize(fx_graph):

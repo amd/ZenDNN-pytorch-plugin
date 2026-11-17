@@ -50,20 +50,26 @@ list(REMOVE_ITEM _ZENTORCH_STABLE_SOURCES
 
 # Not yet portable. Each references ATen symbols that have no stable
 # counterpart, so its ops resolve only through libzentorch.so:
-#   CausalAttentionMask, GDN_ops - still on TORCH_LIBRARY with at::Tensor
-#     kernels.
+#   CausalAttentionMask - still on TORCH_LIBRARY with an at::Tensor kernel.
 #   Sdpa_ref - registers through STABLE_TORCH_LIBRARY, but the AVX-512 flash
 #     kernel and the at::native fallback both still take at::Tensor.
 # Drop a file from this list once its kernel takes torch::stable::Tensor
 # throughout, then re-run the ABI audit (see below).
 list(REMOVE_ITEM _ZENTORCH_STABLE_SOURCES
   "${_ZENTORCH_STABLE_CPP}/CausalAttentionMask.cpp"
-  "${_ZENTORCH_STABLE_CPP}/GDN_ops.cpp"
   "${_ZENTORCH_STABLE_CPP}/Sdpa_ref.cpp")
 
+# GDN kernels live under kernels/, outside the glob above. Compile them here
+# instead of linking libCPUkernels.a, which also carries the ATen-only SDPA
+# kernel. FindCPUkernels.cmake already puts the AVX-512 flags on these
+# sources; setting them again would replace those flags and drop -fPIC.
+file(GLOB _ZENTORCH_STABLE_GDN_SOURCES
+  "${_ZENTORCH_STABLE_CPP}/kernels/layers/gdn/*.cpp")
+list(APPEND _ZENTORCH_STABLE_SOURCES ${_ZENTORCH_STABLE_GDN_SOURCES})
+
 add_library(zentorch_stable SHARED ${_ZENTORCH_STABLE_SOURCES})
-# CPUkernels is not needed here: its only consumers (Sdpa_ref.cpp and
-# GDN_ops.cpp) are excluded from _ZENTORCH_STABLE_SOURCES above.
+# CPUkernels is not needed here: its remaining consumer (Sdpa_ref.cpp) is
+# excluded from _ZENTORCH_STABLE_SOURCES above.
 add_dependencies(zentorch_stable zendnnl::zendnnl_archive)
 target_compile_features(zentorch_stable PUBLIC cxx_std_17)
 # Lets a shared op file drop code that only libzentorch.so needs, such as

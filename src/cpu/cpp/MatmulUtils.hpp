@@ -15,7 +15,6 @@
 #include "Memory.hpp"
 
 #include <c10/util/StringUtil.h>
-#include <torch/csrc/inductor/aoti_torch/generated/c_shim_cpu.h>
 #include <torch/csrc/stable/library.h>
 #include <torch/csrc/stable/ops.h>
 
@@ -95,14 +94,6 @@ get_contiguous_view(const torch::stable::Tensor &tensor) {
     return torch::stable::view(new_tensor, size_vec);
   }
   return torch::stable::view(tensor, size_vec);
-}
-
-inline torch::stable::Tensor mul_by_scalar(const torch::stable::Tensor &self,
-                                           float scalar) {
-  AtenTensorHandle ret = nullptr;
-  TORCH_ERROR_CODE_CHECK(
-      aoti_torch_cpu_mul_Scalar(self.get(), static_cast<double>(scalar), &ret));
-  return torch::stable::Tensor(ret);
 }
 
 // Sizes and strides of a 2-d [N, K] (nn.Linear layout) weight read as the

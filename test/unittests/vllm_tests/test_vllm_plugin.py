@@ -159,8 +159,8 @@ class TestRegisterContract(unittest.TestCase):
             unittest.mock.patch.object(
                 plugin, "_apply_all_patches"
             ) as apply_all,
-            unittest.mock.patch(
-                "zentorch._C.is_avx512_supported", return_value=avx512
+            unittest.mock.patch.object(
+                plugin, "zentorch_device_supported", return_value=avx512
             ),
         ):
             result = plugin.register()
@@ -212,8 +212,8 @@ class TestRegisterContract(unittest.TestCase):
             unittest.mock.patch.object(
                 plugin, "_apply_all_patches"
             ) as apply_all,
-            unittest.mock.patch(
-                "zentorch._C.is_avx512_supported", return_value=True
+            unittest.mock.patch.object(
+                plugin, "zentorch_device_supported", return_value=True
             ),
         ):
             first = plugin.register()
@@ -229,7 +229,7 @@ class TestRegisterContract(unittest.TestCase):
             self.skipTest(f"Installed vLLM {vllm.__version__} is not supported")
 
         with unittest.mock.patch(
-            "zentorch._C.is_avx512_supported", return_value=True
+            "zentorch.vllm.zentorch_device_supported", return_value=True
         ):
             self.assertEqual(
                 register(), "zentorch.vllm._platform.ZenCPUPlatform"
@@ -269,7 +269,7 @@ class TestPatchWiring(unittest.TestCase):
 
         plugin._INITIALIZED = False
         with unittest.mock.patch(
-            "zentorch._C.is_avx512_supported", return_value=True
+            "zentorch.vllm.zentorch_device_supported", return_value=True
         ):
             plugin.register()
 

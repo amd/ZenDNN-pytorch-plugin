@@ -10,104 +10,123 @@
 // functions through the torch.ops.zentorch.* dispatcher in one place so the
 // full op surface (schemas + CPU impls) can be reviewed at a single glance.
 
-#include <torch/all.h>
+#include <torch/csrc/stable/library.h>
+#include <torch/csrc/stable/tensor.h>
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <tuple>
 
 namespace zentorch {
 
-at::Tensor zentorch_gdn_causal_conv1d_fn(
-    const at::Tensor &x, const at::Tensor &weight,
-    const c10::optional<at::Tensor> &bias, at::Tensor &conv_states,
-    const at::Tensor &query_start_loc, const at::Tensor &cache_indices,
-    const at::Tensor &has_initial_state, std::string activation,
+torch::stable::Tensor zentorch_gdn_causal_conv1d_fn(
+    const torch::stable::Tensor &x, const torch::stable::Tensor &weight,
+    const std::optional<torch::stable::Tensor> &bias,
+    torch::stable::Tensor &conv_states,
+    const torch::stable::Tensor &query_start_loc,
+    const torch::stable::Tensor &cache_indices,
+    const torch::stable::Tensor &has_initial_state, std::string activation,
     int64_t pad_slot_id, std::string zentorch_op_name);
 
-at::Tensor zentorch_gdn_causal_conv1d_update(
-    const at::Tensor &x, at::Tensor &conv_state, const at::Tensor &weight,
-    const c10::optional<at::Tensor> &bias, std::string activation,
-    const at::Tensor &conv_state_indices, int64_t null_block_id,
+torch::stable::Tensor zentorch_gdn_causal_conv1d_update(
+    const torch::stable::Tensor &x, torch::stable::Tensor &conv_state,
+    const torch::stable::Tensor &weight,
+    const std::optional<torch::stable::Tensor> &bias, std::string activation,
+    const torch::stable::Tensor &conv_state_indices, int64_t null_block_id,
     int64_t pad_slot_id, std::string zentorch_op_name);
 
-at::Tensor zentorch_gdn_chunk_fwd_o(const at::Tensor &q, const at::Tensor &k,
-                                    const at::Tensor &v, const at::Tensor &h,
-                                    const at::Tensor &g, double scale,
-                                    const at::Tensor &cu_seqlens,
-                                    const at::Tensor &chunk_offsets,
-                                    int64_t chunk_size,
-                                    std::string zentorch_op_name);
-
-std::tuple<at::Tensor, at::Tensor> zentorch_gdn_chunk_gated_delta_rule_fwd(
-    const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
-    const at::Tensor &g, const at::Tensor &beta, double scale,
-    const c10::optional<at::Tensor> &initial_state, bool output_final_state,
-    int64_t chunk_size, const at::Tensor &cu_seqlens,
-    const at::Tensor &chunk_indices, const at::Tensor &chunk_offsets,
+torch::stable::Tensor zentorch_gdn_chunk_fwd_o(
+    const torch::stable::Tensor &q, const torch::stable::Tensor &k,
+    const torch::stable::Tensor &v, const torch::stable::Tensor &h,
+    const torch::stable::Tensor &g, double scale,
+    const torch::stable::Tensor &cu_seqlens,
+    const torch::stable::Tensor &chunk_offsets, int64_t chunk_size,
     std::string zentorch_op_name);
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor>
+std::tuple<torch::stable::Tensor, torch::stable::Tensor>
+zentorch_gdn_chunk_gated_delta_rule_fwd(
+    const torch::stable::Tensor &q, const torch::stable::Tensor &k,
+    const torch::stable::Tensor &v, const torch::stable::Tensor &g,
+    const torch::stable::Tensor &beta, double scale,
+    const std::optional<torch::stable::Tensor> &initial_state,
+    bool output_final_state, int64_t chunk_size,
+    const torch::stable::Tensor &cu_seqlens,
+    const torch::stable::Tensor &chunk_indices,
+    const torch::stable::Tensor &chunk_offsets, std::string zentorch_op_name);
+
+std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor>
 zentorch_gdn_chunk_gated_delta_rule_fwd_h(
-    const at::Tensor &k, const at::Tensor &w, const at::Tensor &u,
-    const at::Tensor &g, const c10::optional<at::Tensor> &initial_state,
+    const torch::stable::Tensor &k, const torch::stable::Tensor &w,
+    const torch::stable::Tensor &u, const torch::stable::Tensor &g,
+    const std::optional<torch::stable::Tensor> &initial_state,
     bool output_final_state, int64_t chunk_size, bool save_new_value,
-    const at::Tensor &cu_seqlens, const at::Tensor &chunk_offsets,
-    int64_t NT_total, std::string zentorch_op_name);
+    const torch::stable::Tensor &cu_seqlens,
+    const torch::stable::Tensor &chunk_offsets, int64_t NT_total,
+    std::string zentorch_op_name);
 
-at::Tensor zentorch_gdn_chunk_local_cumsum(const at::Tensor &g,
-                                           int64_t chunk_size,
-                                           const at::Tensor &cu_seqlens,
-                                           const at::Tensor &chunk_indices,
-                                           std::string zentorch_op_name);
+torch::stable::Tensor zentorch_gdn_chunk_local_cumsum(
+    const torch::stable::Tensor &g, int64_t chunk_size,
+    const torch::stable::Tensor &cu_seqlens,
+    const torch::stable::Tensor &chunk_indices, std::string zentorch_op_name);
 
-at::Tensor zentorch_gdn_chunk_scaled_dot_kkt_fwd(
-    const at::Tensor &k, const at::Tensor &g, const at::Tensor &beta,
-    const at::Tensor &cu_seqlens, const at::Tensor &chunk_indices,
-    int64_t chunk_size, std::string zentorch_op_name);
+torch::stable::Tensor zentorch_gdn_chunk_scaled_dot_kkt_fwd(
+    const torch::stable::Tensor &k, const torch::stable::Tensor &g,
+    const torch::stable::Tensor &beta, const torch::stable::Tensor &cu_seqlens,
+    const torch::stable::Tensor &chunk_indices, int64_t chunk_size,
+    std::string zentorch_op_name);
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor,
+           torch::stable::Tensor, torch::stable::Tensor>
 zentorch_gdn_fused_post_conv_prep(
-    const at::Tensor &conv_output, const at::Tensor &a, const at::Tensor &b,
-    const at::Tensor &A_log, const at::Tensor &dt_bias, int64_t num_k_heads,
+    const torch::stable::Tensor &conv_output, const torch::stable::Tensor &a,
+    const torch::stable::Tensor &b, const torch::stable::Tensor &A_log,
+    const torch::stable::Tensor &dt_bias, int64_t num_k_heads,
     int64_t head_k_dim, int64_t head_v_dim, bool apply_l2norm,
     bool output_g_exp, std::string zentorch_op_name);
 
 void zentorch_gdn_fused_recurrent_gated_delta_rule_packed_decode(
-    const at::Tensor &mixed_qkv, const at::Tensor &a, const at::Tensor &b,
-    const at::Tensor &A_log, const at::Tensor &dt_bias, double scale,
-    at::Tensor &initial_state, at::Tensor &out,
-    const at::Tensor &ssm_state_indices, bool use_qk_l2norm_in_kernel,
-    std::string zentorch_op_name);
-
-at::Tensor zentorch_gdn_fused_sigmoid_gating_delta_rule_update(
-    const at::Tensor &A_log, const at::Tensor &a, const at::Tensor &b,
-    const at::Tensor &dt_bias, const at::Tensor &q, const at::Tensor &k,
-    const at::Tensor &v, double beta_temp, double threshold, double scale,
-    at::Tensor &initial_state, const at::Tensor &cu_seqlens,
-    const at::Tensor &ssm_state_indices,
-    const c10::optional<at::Tensor> &num_accepted_tokens,
+    const torch::stable::Tensor &mixed_qkv, const torch::stable::Tensor &a,
+    const torch::stable::Tensor &b, const torch::stable::Tensor &A_log,
+    const torch::stable::Tensor &dt_bias, double scale,
+    torch::stable::Tensor &initial_state, torch::stable::Tensor &out,
+    const torch::stable::Tensor &ssm_state_indices,
     bool use_qk_l2norm_in_kernel, std::string zentorch_op_name);
 
-at::Tensor zentorch_gdn_l2norm_fwd(const at::Tensor &x, double eps,
-                                   std::string zentorch_op_name);
+torch::stable::Tensor zentorch_gdn_fused_sigmoid_gating_delta_rule_update(
+    const torch::stable::Tensor &A_log, const torch::stable::Tensor &a,
+    const torch::stable::Tensor &b, const torch::stable::Tensor &dt_bias,
+    const torch::stable::Tensor &q, const torch::stable::Tensor &k,
+    const torch::stable::Tensor &v, double beta_temp, double threshold,
+    double scale, torch::stable::Tensor &initial_state,
+    const torch::stable::Tensor &cu_seqlens,
+    const torch::stable::Tensor &ssm_state_indices,
+    const std::optional<torch::stable::Tensor> &num_accepted_tokens,
+    bool use_qk_l2norm_in_kernel, std::string zentorch_op_name);
 
-std::tuple<at::Tensor, at::Tensor> zentorch_gdn_recompute_w_u_fwd(
-    const at::Tensor &k, const at::Tensor &v, const at::Tensor &beta,
-    const at::Tensor &g_cumsum, const at::Tensor &A,
-    const at::Tensor &cu_seqlens, const at::Tensor &chunk_indices,
+torch::stable::Tensor zentorch_gdn_l2norm_fwd(const torch::stable::Tensor &x,
+                                              double eps,
+                                              std::string zentorch_op_name);
+
+std::tuple<torch::stable::Tensor, torch::stable::Tensor>
+zentorch_gdn_recompute_w_u_fwd(
+    const torch::stable::Tensor &k, const torch::stable::Tensor &v,
+    const torch::stable::Tensor &beta, const torch::stable::Tensor &g_cumsum,
+    const torch::stable::Tensor &A, const torch::stable::Tensor &cu_seqlens,
+    const torch::stable::Tensor &chunk_indices, std::string zentorch_op_name);
+
+torch::stable::Tensor zentorch_gdn_rms_norm_gated(
+    const torch::stable::Tensor &x, const torch::stable::Tensor &weight,
+    const torch::stable::Tensor &z, double eps, std::string activation,
     std::string zentorch_op_name);
 
-at::Tensor zentorch_gdn_rms_norm_gated(const at::Tensor &x,
-                                       const at::Tensor &weight,
-                                       const at::Tensor &z, double eps,
-                                       std::string activation,
-                                       std::string zentorch_op_name);
-
-at::Tensor zentorch_gdn_solve_tril(const at::Tensor &A,
-                                   const at::Tensor &cu_seqlens,
-                                   const at::Tensor &chunk_indices,
-                                   std::string zentorch_op_name);
+torch::stable::Tensor zentorch_gdn_solve_tril(
+    const torch::stable::Tensor &A, const torch::stable::Tensor &cu_seqlens,
+    const torch::stable::Tensor &chunk_indices, std::string zentorch_op_name);
 
 } // namespace zentorch
 
-TORCH_LIBRARY_FRAGMENT(zentorch, m) {
+STABLE_TORCH_LIBRARY_FRAGMENT(zentorch, m) {
   m.def("gdn_causal_conv1d_fn("
         "Tensor x, Tensor weight, Tensor? bias, "
         "Tensor(a!) conv_states, "
@@ -206,40 +225,46 @@ TORCH_LIBRARY_FRAGMENT(zentorch, m) {
         ") -> Tensor");
 }
 
-TORCH_LIBRARY_IMPL(zentorch, CPU, m) {
-  m.impl("gdn_causal_conv1d_fn", &zentorch::zentorch_gdn_causal_conv1d_fn);
+STABLE_TORCH_LIBRARY_IMPL(zentorch, CPU, m) {
+  m.impl("gdn_causal_conv1d_fn",
+         TORCH_BOX(&zentorch::zentorch_gdn_causal_conv1d_fn));
 
   m.impl("gdn_causal_conv1d_update",
-         &zentorch::zentorch_gdn_causal_conv1d_update);
+         TORCH_BOX(&zentorch::zentorch_gdn_causal_conv1d_update));
 
-  m.impl("gdn_chunk_fwd_o", &zentorch::zentorch_gdn_chunk_fwd_o);
+  m.impl("gdn_chunk_fwd_o", TORCH_BOX(&zentorch::zentorch_gdn_chunk_fwd_o));
 
   m.impl("gdn_chunk_gated_delta_rule_fwd",
-         &zentorch::zentorch_gdn_chunk_gated_delta_rule_fwd);
+         TORCH_BOX(&zentorch::zentorch_gdn_chunk_gated_delta_rule_fwd));
 
   m.impl("gdn_chunk_gated_delta_rule_fwd_h",
-         &zentorch::zentorch_gdn_chunk_gated_delta_rule_fwd_h);
+         TORCH_BOX(&zentorch::zentorch_gdn_chunk_gated_delta_rule_fwd_h));
 
-  m.impl("gdn_chunk_local_cumsum", &zentorch::zentorch_gdn_chunk_local_cumsum);
+  m.impl("gdn_chunk_local_cumsum",
+         TORCH_BOX(&zentorch::zentorch_gdn_chunk_local_cumsum));
 
   m.impl("gdn_chunk_scaled_dot_kkt_fwd",
-         &zentorch::zentorch_gdn_chunk_scaled_dot_kkt_fwd);
+         TORCH_BOX(&zentorch::zentorch_gdn_chunk_scaled_dot_kkt_fwd));
 
   m.impl("gdn_fused_post_conv_prep",
-         &zentorch::zentorch_gdn_fused_post_conv_prep);
+         TORCH_BOX(&zentorch::zentorch_gdn_fused_post_conv_prep));
 
-  m.impl(
-      "gdn_fused_recurrent_gated_delta_rule_packed_decode",
-      &zentorch::zentorch_gdn_fused_recurrent_gated_delta_rule_packed_decode);
+  m.impl("gdn_fused_recurrent_gated_delta_rule_packed_decode",
+         TORCH_BOX(
+             &zentorch::
+                 zentorch_gdn_fused_recurrent_gated_delta_rule_packed_decode));
 
   m.impl("gdn_fused_sigmoid_gating_delta_rule_update",
-         &zentorch::zentorch_gdn_fused_sigmoid_gating_delta_rule_update);
+         TORCH_BOX(
+             &zentorch::zentorch_gdn_fused_sigmoid_gating_delta_rule_update));
 
-  m.impl("gdn_l2norm_fwd", &zentorch::zentorch_gdn_l2norm_fwd);
+  m.impl("gdn_l2norm_fwd", TORCH_BOX(&zentorch::zentorch_gdn_l2norm_fwd));
 
-  m.impl("gdn_recompute_w_u_fwd", &zentorch::zentorch_gdn_recompute_w_u_fwd);
+  m.impl("gdn_recompute_w_u_fwd",
+         TORCH_BOX(&zentorch::zentorch_gdn_recompute_w_u_fwd));
 
-  m.impl("gdn_rms_norm_gated", &zentorch::zentorch_gdn_rms_norm_gated);
+  m.impl("gdn_rms_norm_gated",
+         TORCH_BOX(&zentorch::zentorch_gdn_rms_norm_gated));
 
-  m.impl("gdn_solve_tril", &zentorch::zentorch_gdn_solve_tril);
+  m.impl("gdn_solve_tril", TORCH_BOX(&zentorch::zentorch_gdn_solve_tril));
 }

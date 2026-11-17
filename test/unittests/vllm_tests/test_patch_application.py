@@ -71,7 +71,7 @@ class TestPatchApplication(unittest.TestCase):
         # on any CI (only kernel EXECUTION needs the hardware).
         zv._INITIALIZED = False
         with unittest.mock.patch(
-            "zentorch._C.is_avx512_supported", return_value=True
+            "zentorch.vllm.zentorch_device_supported", return_value=True
         ):
             platform = zv.register()
         assert platform is not None, "register() returned None under the AVX-512 mock"

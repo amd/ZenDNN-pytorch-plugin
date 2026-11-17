@@ -5,26 +5,17 @@
 
 #include "../../../RMS_norm.hpp"
 #include "../../../Utils.hpp"
-
-#include <ATen/ops/sigmoid.h>
-#include <ATen/ops/silu.h>
-#include <ATen/record_function.h>
-#include <torch/all.h>
-#include <torch/csrc/inductor/aoti_torch/utils.h>
-#include <torch/csrc/stable/ops.h>
-#include <torch/csrc/stable/tensor.h>
+#include "GdnStableOps.hpp"
 
 #include <string>
 
 namespace zentorch {
 
-at::Tensor zentorch_gdn_rms_norm_gated(const at::Tensor &x,
-                                       const at::Tensor &weight,
-                                       const at::Tensor &z, double eps,
-                                       std::string activation,
-                                       std::string zentorch_op_name) {
-  RECORD_FUNCTION("zentorch::gdn_rms_norm_gated",
-                  c10::ArrayRef<c10::IValue>({}));
+torch::stable::Tensor zentorch_gdn_rms_norm_gated(
+    const torch::stable::Tensor &x, const torch::stable::Tensor &weight,
+    const torch::stable::Tensor &z, double eps, std::string activation,
+    std::string zentorch_op_name) {
+  ZENTORCH_RECORD_SCOPE("zentorch::gdn_rms_norm_gated");
 
   ZENTORCH_CHECK(x.dim() == 2, "x must be 2-D (M, V); got dim=", x.dim());
   const int64_t M = x.size(0);
@@ -50,28 +41,23 @@ at::Tensor zentorch_gdn_rms_norm_gated(const at::Tensor &x,
                  activation, "'");
 
   if (M == 0 || V == 0) {
-    return at::empty(x.sizes(), x.options());
+    return torch::stable::new_empty(x, x.sizes());
   }
 
-  auto aten_to_stable = [](const at::Tensor &t) {
-    return torch::stable::Tensor(
-        torch::aot_inductor::new_tensor_handle(at::Tensor(t)));
-  };
+  torch::stable::Tensor x_f =
+      torch::stable::contiguous(torch::stable::to(x, c10::kFloat));
+  torch::stable::Tensor w_f =
+      torch::stable::contiguous(torch::stable::to(weight, c10::kFloat));
+  torch::stable::Tensor z_f =
+      torch::stable::contiguous(torch::stable::to(z, c10::kFloat));
 
-  torch::stable::Tensor x_f = torch::stable::contiguous(
-      torch::stable::to(aten_to_stable(x), c10::kFloat));
-  torch::stable::Tensor w_f = torch::stable::contiguous(
-      torch::stable::to(aten_to_stable(weight), c10::kFloat));
-  at::Tensor z_f = z.to(c10::kFloat).contiguous();
-
-  torch::stable::Tensor y_stable =
+  torch::stable::Tensor y_f =
       zentorch::zentorch_rms_norm(x_f, w_f, eps, "zentorch::zentorch_rms_norm");
-  at::Tensor y_f =
-      *torch::aot_inductor::tensor_handle_to_tensor_pointer(y_stable.get());
 
-  at::Tensor gate_f = is_sigmoid ? at::sigmoid(z_f) : at::silu(z_f);
+  torch::stable::Tensor gate_f =
+      is_sigmoid ? gdn::sigmoid(z_f) : gdn::silu(z_f);
 
-  return (y_f * gate_f).to(x.scalar_type());
+  return torch::stable::to(gdn::mul(y_f, gate_f), x.scalar_type());
 }
 
 } // namespace zentorch

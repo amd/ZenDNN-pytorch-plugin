@@ -45,7 +45,7 @@ class TestTorchAODispatchApplied(unittest.TestCase):
 
         plugin._INITIALIZED = False
         with unittest.mock.patch(
-            "zentorch._C.is_avx512_supported", return_value=True
+            "zentorch.vllm.zentorch_device_supported", return_value=True
         ):
             plugin.register()
         self.assertIn("TorchAO", plugin.APPLIED_PATCHES)

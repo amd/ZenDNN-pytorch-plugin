@@ -4,15 +4,14 @@
  ******************************************************************************/
 
 #include "../../../Utils.hpp"
+#include "GdnStableOps.hpp"
 
-#include <ATen/Parallel.h>
-#include <ATen/record_function.h>
 #include <c10/util/BFloat16.h>
 #include <c10/util/Half.h>
-#include <torch/all.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <string>
 
 namespace zentorch {
 namespace {
@@ -37,48 +36,50 @@ inline void process_chunk(int64_t bos, int64_t cs_start, int64_t cs_end,
 }
 
 template <typename g_t>
-void run_dispatched(const at::Tensor &g, const at::Tensor &cu_seqlens,
-                    const at::Tensor &chunk_indices, int64_t chunk_size,
-                    at::Tensor &out, int64_t HV, int64_t NT) {
+void run_dispatched(const torch::stable::Tensor &g,
+                    const torch::stable::Tensor &cu_seqlens,
+                    const torch::stable::Tensor &chunk_indices,
+                    int64_t chunk_size, torch::stable::Tensor &out, int64_t HV,
+                    int64_t NT) {
   const int64_t g_stride_t = g.stride(1);
   const int64_t g_stride_h = g.stride(2);
   const int64_t out_stride_t = out.stride(1);
   const int64_t out_stride_h = out.stride(2);
 
   const g_t *g_base = g.const_data_ptr<g_t>();
-  float *out_base = out.data_ptr<float>();
+  float *out_base = out.mutable_data_ptr<float>();
   const int32_t *cu_seqlens_p = cu_seqlens.const_data_ptr<int32_t>();
   const int32_t *chunk_indices_p = chunk_indices.const_data_ptr<int32_t>();
 
-  at::parallel_for(0, NT, /*grain_size=*/1, [&](int64_t start, int64_t end) {
-    for (int64_t r = start; r < end; ++r) {
-      const int32_t seq_idx = chunk_indices_p[2 * r + 0];
-      const int32_t chunk_idx = chunk_indices_p[2 * r + 1];
-      const int64_t bos = cu_seqlens_p[seq_idx];
-      const int64_t eos = cu_seqlens_p[seq_idx + 1];
-      const int64_t cs_start = bos + chunk_idx * chunk_size;
-      const int64_t cs_end = std::min(cs_start + chunk_size, eos);
-      if (cs_start >= cs_end) {
-        continue;
-      }
+  torch::stable::parallel_for(
+      0, NT, /*grain_size=*/1, [&](int64_t start, int64_t end) {
+        for (int64_t r = start; r < end; ++r) {
+          const int32_t seq_idx = chunk_indices_p[2 * r + 0];
+          const int32_t chunk_idx = chunk_indices_p[2 * r + 1];
+          const int64_t bos = cu_seqlens_p[seq_idx];
+          const int64_t eos = cu_seqlens_p[seq_idx + 1];
+          const int64_t cs_start = bos + chunk_idx * chunk_size;
+          const int64_t cs_end = std::min(cs_start + chunk_size, eos);
+          if (cs_start >= cs_end) {
+            continue;
+          }
 
-      const g_t *g_seq_base = g_base + bos * g_stride_t;
-      float *out_seq_base = out_base + bos * out_stride_t;
-      process_chunk<g_t>(bos, cs_start, cs_end, HV, g_stride_t, g_stride_h,
-                         out_stride_t, out_stride_h, g_seq_base, out_seq_base);
-    }
-  });
+          const g_t *g_seq_base = g_base + bos * g_stride_t;
+          float *out_seq_base = out_base + bos * out_stride_t;
+          process_chunk<g_t>(bos, cs_start, cs_end, HV, g_stride_t, g_stride_h,
+                             out_stride_t, out_stride_h, g_seq_base,
+                             out_seq_base);
+        }
+      });
 }
 
 } // anonymous namespace
 
-at::Tensor zentorch_gdn_chunk_local_cumsum(const at::Tensor &g,
-                                           int64_t chunk_size,
-                                           const at::Tensor &cu_seqlens,
-                                           const at::Tensor &chunk_indices,
-                                           std::string zentorch_op_name) {
-  RECORD_FUNCTION("zentorch::gdn_chunk_local_cumsum",
-                  c10::ArrayRef<c10::IValue>({}));
+torch::stable::Tensor zentorch_gdn_chunk_local_cumsum(
+    const torch::stable::Tensor &g, int64_t chunk_size,
+    const torch::stable::Tensor &cu_seqlens,
+    const torch::stable::Tensor &chunk_indices, std::string zentorch_op_name) {
+  ZENTORCH_RECORD_SCOPE("zentorch::gdn_chunk_local_cumsum");
 
   ZENTORCH_CHECK(g.dim() == 3,
                  "g must be 3-D (1, T_total, HV); got dim=", g.dim());
@@ -116,7 +117,8 @@ at::Tensor zentorch_gdn_chunk_local_cumsum(const at::Tensor &g,
                  " with T_total=",
                  T_total);
 
-  at::Tensor out = at::empty({1, T_total, HV}, g.options().dtype(c10::kFloat));
+  torch::stable::Tensor out =
+      torch::stable::new_empty(g, {1, T_total, HV}, c10::kFloat);
 
   if (T_total == 0 || HV == 0) {
     return out;

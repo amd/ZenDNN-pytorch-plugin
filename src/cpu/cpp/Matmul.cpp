@@ -6,6 +6,7 @@
 #include "EnvReader.hpp"
 #include "MatmulUtils.hpp"
 #include "Ops.hpp"
+#include "StableOps.hpp"
 
 #include <c10/util/StringUtil.h>
 #include <torch/csrc/stable/library.h>
@@ -70,7 +71,7 @@ torch::stable::Tensor zendnnl_matmul_impl(
 
   const bool bias_defined = bias.defined() && bias.numel() != 0;
   const torch::stable::Tensor beta_bias =
-      bias_defined ? (beta == 1 ? bias : mul_by_scalar(bias, beta)) : bias;
+      bias_defined ? (beta == 1 ? bias : mul_scalar(bias, beta)) : bias;
 
   // "validate_zendnnl_direct_kernel_usage" returns a boolean representing
   // whether the direct kernel will be used or not. If true, then the direct
@@ -114,10 +115,10 @@ torch::stable::Tensor zendnnl_matmul_impl(
     }
     if (bias_defined) {
       const torch::stable::Tensor scaled_bias =
-          (beta == 1.0f) ? bias : mul_by_scalar(bias, beta);
+          (beta == 1.0f) ? bias : mul_scalar(bias, beta);
       return torch::stable::copy_(result, scaled_bias);
     }
-    result = mul_by_scalar(result, beta);
+    result = mul_scalar(result, beta);
     return result;
   }
   if (alpha != 1.0f && bias_defined) {
@@ -315,7 +316,7 @@ torch::stable::Tensor zentorch_addmm(const torch::stable::Tensor &self,
   // When alpha is 0, no matrix multiplication is needed, and bias (here
   // self), multiplied by beta can be returned.
   if (alpha_float == 0.0f) {
-    return mul_by_scalar(self, beta_float);
+    return mul_scalar(self, beta_float);
   }
 
   // Sending the self tensor (this represents the bias in the nn.Module
@@ -327,7 +328,7 @@ torch::stable::Tensor zentorch_addmm(const torch::stable::Tensor &self,
   // which ultimately results in wrong outputs.
 
   add_input =
-      (beta_float != 1.0f) ? mul_by_scalar(add_input, beta_float) : add_input;
+      (beta_float != 1.0f) ? mul_scalar(add_input, beta_float) : add_input;
   const std::vector<int64_t> post_op_ids = {
       static_cast<int64_t>(BINARY_POST_OP::ADD),
       static_cast<int64_t>(UNARY_POST_OP::POST_OP_NONE)};
@@ -366,7 +367,7 @@ torch::stable::Tensor zentorch_baddbmm(const torch::stable::Tensor &self,
   // When alpha is 0, no matrix multiplication is needed, and bias (here
   // self), multiplied by beta can be returned.
   if (alpha_float == 0.0f) {
-    return mul_by_scalar(self, beta_float);
+    return mul_scalar(self, beta_float);
   }
 
   // TODO
