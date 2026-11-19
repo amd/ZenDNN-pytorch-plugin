@@ -45,7 +45,7 @@ Table of Contents
 
 ## 1.1. Overview
 
-__The latest  ZenDNN Plugin for PyTorch* (zentorch) [2.15.0.0] is here__
+__The latest  ZenDNN Plugin for PyTorch* (zentorch) [2.15.0.1] is here__
 
 The ZenDNN plugin for PyTorch is called zentorch.
 
@@ -58,7 +58,7 @@ They also incorporate optimized embedding bag kernels and enhanced zenMatMul mat
 
 Combined with PyTorch's torch.compile, zentorch transforms deep learning pipelines into finely-tuned, AMD-specific engines, delivering unparalleled efficiency and speed for large-scale inference workloads
 
-_zentorch_ supports PyTorch v2.15.0 (recommended), v2.14.1, and v2.14.0 (minimum). Install the zentorch version matching your PyTorch — zentorch 2.15.0.0 for PyTorch v2.15.0, zentorch 2.14.1.1 for PyTorch v2.14.1, or zentorch 2.14.0.3 for PyTorch v2.14.0, offering a high-performance experience for deep learning on AMD EPYC™ platforms.
+_zentorch_ supports PyTorch v2.15.0 (recommended), v2.14.1, and v2.14.0 (minimum). Install the zentorch version matching your PyTorch — zentorch 2.15.0.1 for PyTorch v2.15.0, zentorch 2.14.1.2 for PyTorch v2.14.1, or zentorch 2.14.0.4 for PyTorch v2.14.0, offering a high-performance experience for deep learning on AMD EPYC™ platforms.
 
 
 ## Support
@@ -111,7 +111,7 @@ Refer to the [support matrix](https://www.amd.com/en/developer/zendnn.html#getti
 # 2. Installation
 
 _zentorch_ can be installed using binary wheel file or can be built from source itself.
-_zentorch_ supports PyTorch v2.15.0 (recommended), v2.14.1, and v2.14.0 (minimum). Install the zentorch version matching your PyTorch — zentorch v2.15.0.0 for PyTorch v2.15.0, zentorch v2.14.1.1 for PyTorch v2.14.1, or zentorch v2.14.0.3 for PyTorch v2.14.0.
+_zentorch_ supports PyTorch v2.15.0 (recommended), v2.14.1, and v2.14.0 (minimum). Install the zentorch version matching your PyTorch — zentorch v2.15.0.1 for PyTorch v2.15.0, zentorch v2.14.1.2 for PyTorch v2.14.1, or zentorch v2.14.0.4 for PyTorch v2.14.0. Until these versions are on PyPI, build them from source (section 2.2); the PyPI commands in section 2.1 install the previous release.
 
 ## 2.1. From PyPI
 
@@ -192,17 +192,17 @@ python setup.py bdist_wheel
 
 #### 2.2.2.5. To install the wheel file of _zentorch_
 ```bash
-pip install dist/zentorch-2.15.0.0-cp312-cp312-linux_x86_64.whl
+pip install dist/zentorch-2.15.0.1-cp312-cp312-linux_x86_64.whl
 ```
 or
 
 ```bash
-pip install dist/zentorch-2.14.1.1-cp312-cp312-linux_x86_64.whl
+pip install dist/zentorch-2.14.1.2-cp312-cp312-linux_x86_64.whl
 ```
 or
 
 ```bash
-pip install dist/zentorch-2.14.0.3-cp312-cp312-linux_x86_64.whl
+pip install dist/zentorch-2.14.0.4-cp312-cp312-linux_x86_64.whl
 ```
 >**Note:** After installation, run the following script for recommended environment settings:
 >```bash
@@ -383,7 +383,7 @@ TORCH_COMPILE_DEBUG=1 python test.py
 For more information about TORCH_COMPILE_DEBUG refer to the official PyTorch documentation available.
 
 # 6. Performance tuning and Benchmarking
-For zentorch v2.15.0.0, v2.14.1.1, and v2.14.0.3, please see the **Tuning Guidelines** section of ZenDNN User Guide for performance tuning. ZenDNN User Guide can be downloaded from [here](https://developer.amd.com/zendnn)
+For zentorch v2.15.0.1, v2.14.1.2, and v2.14.0.4, please see the **Tuning Guidelines** section of ZenDNN User Guide for performance tuning. ZenDNN User Guide can be downloaded from [here](https://developer.amd.com/zendnn)
 
 # 7. Additional Utilities:
 
