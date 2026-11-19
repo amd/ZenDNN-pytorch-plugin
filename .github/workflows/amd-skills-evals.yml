@@ -44,7 +44,7 @@ jobs:
   structural:
     name: Structural Tests
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.structural }}
-    runs-on: amd-zenai-arc-xxsmall-dind
+    runs-on: amd-zenai-arc-xsmall-af
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -56,7 +56,7 @@ jobs:
   routing:
     name: Routing Tests (${{ matrix.skill }})
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.routing }}
-    runs-on: amd-zenai-arc-xsmall-dind
+    runs-on: amd-zenai-arc-xsmall-af
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -93,7 +93,7 @@ jobs:
   behavioral:
     name: Behavioral Tests (${{ matrix.skill }})
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.behavioral }}
-    runs-on: amd-zenai-arc-xsmall-dind
+    runs-on: amd-zenai-arc-xsmall-af
     timeout-minutes: 45
     strategy:
       fail-fast: false

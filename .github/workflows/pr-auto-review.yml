@@ -20,7 +20,7 @@ jobs:
 
     timeout-minutes: 2
 
-    runs-on: amd-zenai-arc-nano-dind
+    runs-on: amd-zenai-arc-nano-af
 
     steps:
       - name: Determine PR number
