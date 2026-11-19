@@ -5,7 +5,7 @@
 
 """zentorch CPU Platform for vLLM.
 
-Targets vLLM 0.33.0 / PyTorch 2.14. vLLM's stock CpuPlatform configures
+Targets vLLM 0.33.0-0.34.0 / PyTorch 2.14. vLLM's stock CpuPlatform configures
 the CPU compile defaults and CPU-only profiler handling, so this subclass marks
 the platform as Zen and injects the zentorch inductor optimize pass.
 """

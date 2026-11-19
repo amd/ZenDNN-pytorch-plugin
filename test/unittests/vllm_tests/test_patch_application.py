@@ -38,6 +38,8 @@ _PATCH_TARGETS = [
     ("GatedDeltaNet",
      "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
      "QwenGatedDeltaNetAttention", "_zentorch_gdn_patched", "forward_cpu"),
+    ("CPUSamplingWarmup", "vllm.v1.worker.gpu.warmup",
+     "warmup_kernels", "_zentorch_drives_registry", None),
 ]
 
 # Pre-0.29 import-hook state to reset when testing those releases.

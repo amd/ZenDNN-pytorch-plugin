@@ -5,8 +5,8 @@
 
 """vLLM - zentorch integration via the plugin pattern.
 
-Supports released vLLM 0.33.0 on PyTorch 2.14.x; other versions fall back to the
-stock CPU platform.
+Supports released vLLM 0.33.0 and 0.34.0 on PyTorch 2.14.x; other versions fall
+back to the stock CPU platform.
 
 Entry points:
 - vllm.platform_plugins -> returns the ZenCPUPlatform class path
@@ -57,6 +57,9 @@ from zentorch.vllm._fused_mlp_patch import (  # noqa: E402, F401
 from zentorch.vllm._decoder_prefill_sdpa_patch import (  # noqa: E402, F401
     _apply_prefill_sdpa_patch,
 )
+from zentorch.vllm._sampling_warmup_patch import (  # noqa: E402, F401
+    _apply_sampling_warmup_patch,
+)
 from zentorch.vllm._sdpa_utils import zentorch_sdpa_supports_dtype  # noqa: E402
 
 logger = get_logger(__name__)
@@ -68,8 +71,8 @@ logger = get_logger(__name__)
 # upper bound is explicit, not an open "< next minor" range: bump VLLM_MAX_VERSION
 # after validating each new patch release.
 VLLM_MIN_VERSION = "0.33.0"
-VLLM_MAX_VERSION = "0.33.0"
-# vLLM 0.33 pins torch 2.14.0; any 2.14.x patch release is accepted (zentorch's
+VLLM_MAX_VERSION = "0.34.0"
+# vLLM 0.33-0.34 pin torch 2.14.0; any 2.14.x patch release is accepted (zentorch's
 # native library is minor-locked, see zentorch/__init__.py).
 TORCH_VERSION = (2, 14)
 
@@ -111,7 +114,7 @@ def is_supported_vllm(ver: str | None) -> bool:
 
 
 def is_supported_torch() -> bool:
-    """True iff the running PyTorch is 2.14.x (the vLLM 0.33 CPU pin)."""
+    """True iff the running PyTorch is 2.14.x (the vLLM 0.33-0.34 CPU pin)."""
     from torch.torch_version import TorchVersion
 
     version = TorchVersion(torch.__version__)
@@ -447,6 +450,7 @@ _PATCHES = (
     ("CPUSdpa", _apply_cpu_sdpa_patch),
     ("DecoderPrefillSdpa", _apply_prefill_sdpa_patch),
     ("GatedDeltaNet", _apply_gdn_patch),
+    ("CPUSamplingWarmup", _apply_sampling_warmup_patch),
 )
 
 # Names of patches whose apply() returned True in this process (test hook).

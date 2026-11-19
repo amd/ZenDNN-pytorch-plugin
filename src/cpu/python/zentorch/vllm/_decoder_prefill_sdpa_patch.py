@@ -56,13 +56,14 @@ def should_use_zentorch_prefill_sdpa(
     sliding_window: int | None,
     logits_soft_cap: float | None,
     sinks: torch.Tensor | None,
-    is_fp8_kv_cache: bool,
+    kv_quant_mode: int,
     kv_sharing_target_layer_name: str | None,
     dtype: torch.dtype,
     kv_cache_dtype: str | None = None,
 ) -> bool:
     """True for plain decoder self-attention that zentorch_sdpa can run."""
     from vllm.v1.attention.backend import AttentionType
+    from vllm.v1.kv_cache_interface import KVQuantMode
 
     if attn_type != AttentionType.DECODER or alibi_slopes is not None:
         return False
@@ -72,8 +73,12 @@ def should_use_zentorch_prefill_sdpa(
     if kv_sharing_target_layer_name is not None:
         return False
     # A cached prefix has to be decoded out of the quantized cache, which is
-    # only implemented for the fp8 formats the CPU cache writer produces.
-    if is_fp8_kv_cache and fp8_kv_cache_dtype(kv_cache_dtype) is None:
+    # only implemented for the per-tensor fp8 formats the CPU cache writer
+    # produces.
+    if kv_quant_mode != KVQuantMode.NONE and (
+        kv_quant_mode != KVQuantMode.FP8_PER_TENSOR
+        or fp8_kv_cache_dtype(kv_cache_dtype) is None
+    ):
         return False
     return zentorch_sdpa_supports_dtype(dtype)
 
@@ -432,8 +437,8 @@ def _group_uses_zentorch_prefill_sdpa(builder) -> bool:
 
 
 def _record_prefill_split(builder, attn_metadata, common_attn_metadata) -> None:
-    from vllm import _custom_ops as ops
     from vllm import envs
+    from vllm.v1.attention.backends.cpu_attn import ops
     from vllm.v1.attention.backends.utils import split_decodes_prefills_and_extends
 
     if (
@@ -491,6 +496,7 @@ def _do_patch_prefill_sdpa() -> bool:
         CPUAttentionBackendImpl,
         CPUAttentionMetadataBuilder,
     )
+    from vllm.v1.kv_cache_interface import get_kv_quant_mode
 
     if hasattr(CPUAttentionMetadataBuilder, "_record_prefill_split"):
         logger.debug("[zentorch] vLLM already routes prefill through zentorch_sdpa")
@@ -511,7 +517,7 @@ def _do_patch_prefill_sdpa() -> bool:
             sliding_window=self.sliding_window,
             logits_soft_cap=self.logits_soft_cap,
             sinks=self.sinks,
-            is_fp8_kv_cache=self.is_fp8_kv_cache,
+            kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
             kv_sharing_target_layer_name=self.kv_sharing_target_layer_name,
             dtype=_model_dtype(),
             kv_cache_dtype=self.kv_cache_dtype,
