@@ -27,7 +27,7 @@ on:
 
 jobs:
   build:
-    runs-on: [amd-zenai-arc-large-dind]
+    runs-on: [amd-zenai-arc-large-af]
     env:
       PYTHON_VERSION: '3.12'
       ZENTORCH_VERSION: '5.2.0'

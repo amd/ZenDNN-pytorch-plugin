@@ -39,7 +39,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: [amd-zenai-arc-xlarge-dind]
+    runs-on: [amd-zenai-arc-large-af]
     env:
       PYTHON_VERSION: '3.12'
       ZENTORCH_VERSION: '2.15.0.1'

@@ -120,7 +120,7 @@ jobs:
   zentorch-build:
     name: zentorch-build
     if: github.event_name != 'pull_request' || github.event.action != 'unlabeled'
-    runs-on: amd-zenai-arc-large-dind
+    runs-on: amd-zenai-arc-large-af
     outputs:
       plugin_sha: ${{ steps.plugin_sha.outputs.sha }}
       unit_test_scope: ${{ steps.unit_test_scope.outputs.scope }}
@@ -1021,7 +1021,7 @@ jobs:
   unit-tests:
     name: ${{ matrix.label }}
     needs: zentorch-build
-    runs-on: amd-zenai-arc-small-dind
+    runs-on: amd-zenai-arc-small-af
     strategy:
       fail-fast: false
       matrix:
@@ -1133,7 +1133,7 @@ jobs:
       (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name == 'READY')
       || (github.event_name == 'repository_dispatch' && (github.event.action == 'zendnn-pr' || github.event.action == 'zendnnl-pr'))
       || (github.event_name == 'workflow_dispatch' && github.event.inputs.unit_test_scope == 'full')
-    runs-on: amd-zenai-arc-large-dind
+    runs-on: amd-zenai-arc-large-af
     env:
       PYTHON_VERSION: '3.12'
       NATIVE_TORCH_VERSION: '2.15.0'
