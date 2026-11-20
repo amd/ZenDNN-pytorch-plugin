@@ -164,7 +164,7 @@ test/
 `test_group_matmul`, `test_horizontal_embedding_bag_group`,
 `test_horizontal_embedding_group`, `test_linear`, `test_matmul_direct`,
 `test_matmul_tanh`, `test_mm`, `test_mm_silu`, `test_mm_silu_mul`,
-`test_prepare_4d_causal_attention_mask`, `test_qlinear`, `test_qlinear_eltwise`,
+`test_qlinear`, `test_qlinear_eltwise`,
 `test_qlinear_mul_add`, `test_quant_embedding_bag`, `test_rms_norm`,
 `test_woq_linear`, `test_woq_linear_asymmetric`
 

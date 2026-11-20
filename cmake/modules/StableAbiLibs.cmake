@@ -50,13 +50,11 @@ list(REMOVE_ITEM _ZENTORCH_STABLE_SOURCES
 
 # Not yet portable. Each references ATen symbols that have no stable
 # counterpart, so its ops resolve only through libzentorch.so:
-#   CausalAttentionMask - still on TORCH_LIBRARY with an at::Tensor kernel.
 #   Sdpa_ref - registers through STABLE_TORCH_LIBRARY, but the AVX-512 flash
 #     kernel and the at::native fallback both still take at::Tensor.
 # Drop a file from this list once its kernel takes torch::stable::Tensor
 # throughout, then re-run the ABI audit (see below).
 list(REMOVE_ITEM _ZENTORCH_STABLE_SOURCES
-  "${_ZENTORCH_STABLE_CPP}/CausalAttentionMask.cpp"
   "${_ZENTORCH_STABLE_CPP}/Sdpa_ref.cpp")
 
 # GDN kernels live under kernels/, outside the glob above. Compile them here
