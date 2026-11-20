@@ -277,14 +277,20 @@ class TestPatchWiring(unittest.TestCase):
             import zentorch.vllm._core  # noqa: F401
 
     def test_apply_all_records_applied_patches(self):
+        import os
+
         from zentorch import vllm as plugin
 
         if not plugin.is_supported_vllm(vllm.__version__):
             self.skipTest(f"Installed vLLM {vllm.__version__} is not supported")
 
         plugin._INITIALIZED = False
-        with unittest.mock.patch(
-            "zentorch.vllm.zentorch_device_supported", return_value=True
+        # FusedMLP is applied only under ZENTORCH_FUSED_FFN=1 (not the default).
+        with (
+            unittest.mock.patch(
+                "zentorch.vllm.zentorch_device_supported", return_value=True
+            ),
+            unittest.mock.patch.dict(os.environ, {"ZENTORCH_FUSED_FFN": "1"}),
         ):
             plugin.register()
 
@@ -322,12 +328,17 @@ class TestFusedMLPPatch(unittest.TestCase):
 
         from zentorch.vllm import _fused_mlp_patch as fmp
 
-        for mode in ("0", "2"):
+        # None: unset, which selects the graph fusion (mode 2).
+        for mode in (None, "0", "2"):
             with (
                 self.subTest(mode=mode),
-                unittest.mock.patch.dict(os.environ, {"ZENTORCH_FUSED_FFN": mode}),
+                unittest.mock.patch.dict(os.environ),
                 unittest.mock.patch.object(fmp, "patch_now_or_on_import") as arm,
             ):
+                if mode is None:
+                    os.environ.pop("ZENTORCH_FUSED_FFN", None)
+                else:
+                    os.environ["ZENTORCH_FUSED_FFN"] = mode
                 self.assertFalse(fmp._apply_fused_mlp_patch_impl())
                 arm.assert_not_called()
 

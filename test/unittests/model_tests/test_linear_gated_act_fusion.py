@@ -350,7 +350,8 @@ class Test_Linear_Gated_Act_Fusion_Model(Linear_Gated_Act_Fusion_Mixin, AddmmTes
     def test_linear_gated_act_fused_ffn_mode_model(self, dtype):
         from zentorch._utils import fused_ffn_mode
 
-        for mode in (None, "0", "1"):
+        # Unset selects the graph fusion (mode 2); 0 and 1 leave it out.
+        for mode, expected in ((None, 1), ("0", 0), ("1", 0)):
             with self.subTest(mode=mode), mock.patch.dict(os.environ):
                 if mode is None:
                     os.environ.pop("ZENTORCH_FUSED_FFN")
@@ -359,7 +360,7 @@ class Test_Linear_Gated_Act_Fusion_Model(Linear_Gated_Act_Fusion_Mixin, AddmmTes
                 model = Custom_Model_Linear_Gated_Act(
                     self.data.k, self.data.n, torch.bfloat16
                 )
-                self._check_fusion(model, self.data.x, 0)
+                self._check_fusion(model, self.data.x, expected)
         with (
             mock.patch.dict(os.environ, {"ZENTORCH_FUSED_FFN": "3"}),
             self.assertRaisesRegex(ValueError, "must be 0, 1 or 2"),

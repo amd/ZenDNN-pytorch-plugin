@@ -167,37 +167,35 @@ class Test_Linear_Gated_Act(GroupMatmulTestCase):
         w13 = self.data.w13_weights_gated[0]  # int8 [2D, K]
         w13_scale = self.data.w13_scales_gated[0]  # per-channel [2D]
         dq_w13 = w13.float() * w13_scale.unsqueeze(1)
+        # The frozen-graph weight prepack pass prepacks DA8W8 weights this way.
+        prepacked = torch.ops.zentorch.zentorch_weight_prepack_for_dynamic_qlinear(
+            w13.clone(), False
+        )
         for activation in GATED_ACTIVATIONS:
             ref = self._apply_gated_activation(
                 dynamic_quant_dequant_per_token(x) @ dq_w13.t(), activation
             )
-            for out_variant in (False, True):
-                with self.subTest(activation=activation, out_variant=out_variant):
+            for out_variant, is_prepacked in (
+                (False, False), (True, False), (False, True), (True, True)
+            ):
+                with self.subTest(
+                    activation=activation,
+                    out_variant=out_variant,
+                    prepacked=is_prepacked,
+                ):
                     _clear_weight_cache()
                     # ZenDNN's default weight cache may reorder a plain
                     # weight buffer in place, so each call gets its own copy.
                     output = self._run_op(
                         x,
-                        w13.clone(),
+                        prepacked if is_prepacked else w13.clone(),
                         activation,
                         out_variant,
                         weight_scales=w13_scale,
+                        is_weight_prepacked=is_prepacked,
                     )
                     self.assertFalse(torch.isnan(output).any())
                     self.assertEqual(output.float(), ref, atol=ATOL, rtol=RTOL)
-
-        # The frozen-graph weight prepack pass prepacks DA8W8 weights this way.
-        # ZenDNN runs a prepacked DA8W8 weight on a route with no fused
-        # gated-activation writer for the tight [M, I] output, so the fusion
-        # pass leaves such a gate/up unfused.
-        prepacked = torch.ops.zentorch.zentorch_weight_prepack_for_dynamic_qlinear(
-            w13.clone(), False
-        )
-        _clear_weight_cache()
-        with self.assertRaisesRegex(RuntimeError, "matmul_direct with gated activation"):
-            self._run_op(
-                x, prepacked, "silu", weight_scales=w13_scale, is_weight_prepacked=True
-            )
 
     @GroupMatmulTestCase.hypothesis_params_group_matmul_itr(
         dtype_list=supported_dtypes_bf16, bias_opt_list=[False], **DA8W4_SHAPES,

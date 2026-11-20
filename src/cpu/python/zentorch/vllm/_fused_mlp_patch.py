@@ -454,7 +454,7 @@ def _do_patch_fused_mlp() -> bool:
 
 
 def _apply_fused_mlp_patch_impl() -> bool:
-    """Fuse dense MLPs on Zen CPU when ``ZENTORCH_FUSED_FFN=1`` (the default).
+    """Fuse dense MLPs on Zen CPU when ``ZENTORCH_FUSED_FFN=1``.
 
     Arms the fused-MLP wrapper on
     ``base_loader.process_weights_after_loading`` (deferred until that module

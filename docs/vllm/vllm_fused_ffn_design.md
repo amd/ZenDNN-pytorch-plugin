@@ -862,8 +862,8 @@ print(llm.generate('Hello, world!'))
 **Environment Variables**:
 - `ZENTORCH_FUSED_FFN` - Dense-FFN fusion mode:
   - `0`: no FFN fusion; the original `forward` runs unchanged.
-  - `1` (default): this vLLM dense-MLP → fused-FFN replacement.
-  - `2`: instead of this replacement, the zentorch graph pass fuses the
+  - `1`: this vLLM dense-MLP → fused-FFN replacement.
+  - `2` (default): instead of this replacement, the zentorch graph pass fuses the
     gate/up linear and its gated activation into
     `zentorch_linear_gated_act` (compiled runs only; also applies to
     `torch.compile(backend="zentorch")` outside vLLM). Only bf16, DA8W8 and
@@ -896,7 +896,7 @@ Any failing check leaves that module on its native `forward`.
 **Diagnosis**:
 ```bash
 # Is the feature enabled?
-echo "$ZENTORCH_FUSED_FFN"    # must be unset or 1
+echo "$ZENTORCH_FUSED_FFN"    # must be 1
 
 # Operator availability
 python -c "import torch, zentorch; print(hasattr(torch.ops.zentorch, 'zentorch_fused_ffn_concat'))"
@@ -906,7 +906,7 @@ export VLLM_LOGGING_LEVEL=DEBUG
 ```
 
 **Possible Causes**:
-- `ZENTORCH_FUSED_FFN` set to 0 or 2 → this replacement disabled
+- `ZENTORCH_FUSED_FFN` unset, 0 or 2 → this replacement disabled
 - Not running on a Zen CPU → zentorch Zen plugin inactive
 - zentorch not installed / import failed → install zentorch
 - Weights not FP32/BF16, DA8W8 or DA8W4 → fusion skipped

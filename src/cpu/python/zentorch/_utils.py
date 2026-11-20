@@ -38,9 +38,9 @@ def zentorch_device_supported(op_name: str) -> bool:
 
 
 def fused_ffn_mode() -> int:
-    """ZENTORCH_FUSED_FFN: 0 = no dense-FFN fusion, 1 = vLLM dense-MLP patch
-    (default), 2 = gate/up linear + gated activation graph fusion."""
-    mode = os.environ.get("ZENTORCH_FUSED_FFN", "1")
+    """ZENTORCH_FUSED_FFN: 0 = no dense-FFN fusion, 1 = vLLM dense-MLP patch,
+    2 = gate/up linear + gated activation graph fusion (default)."""
+    mode = os.environ.get("ZENTORCH_FUSED_FFN", "2")
     if mode not in ("0", "1", "2"):
         raise ValueError(f"ZENTORCH_FUSED_FFN must be 0, 1 or 2, got {mode!r}")
     return int(mode)
