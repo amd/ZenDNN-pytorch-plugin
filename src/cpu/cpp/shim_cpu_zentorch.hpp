@@ -293,10 +293,10 @@ AOTI_TORCH_EXPORT AOTITorchError aoti_torch_cpu_zentorch_linear_gated_act_out(
 // ============================================================================
 // RMS norm. `zentorch_rms_norm` returns a normalized output tensor.
 // `zentorch_add_rms_norm_` is void-returning and mutates two args in place:
-// `input` (Tensor(a!)) and `residual` (Tensor(b!)). Both carry a `float`
-// epsilon and a `str` op-name -- the `str` is not StableIValue-representable,
-// so without these shims cpp_wrapper falls back to the slow
-// `custom_op_wrapper` Python path.
+// `input` (Tensor(a!)) and `residual` (Tensor(b!)). Every norm op carries a
+// `float` epsilon and a `str` op-name -- the `str` is not
+// StableIValue-representable, so without these shims cpp_wrapper falls back to
+// the slow `custom_op_wrapper` Python path.
 // ============================================================================
 
 AOTI_TORCH_EXPORT AOTITorchError aoti_torch_cpu_zentorch_rms_norm(
@@ -306,6 +306,22 @@ AOTI_TORCH_EXPORT AOTITorchError aoti_torch_cpu_zentorch_rms_norm(
 AOTI_TORCH_EXPORT AOTITorchError aoti_torch_cpu_zentorch_add_rms_norm_(
     AtenTensorHandle input, AtenTensorHandle weight, AtenTensorHandle residual,
     double epsilon, const char *zentorch_op_name);
+
+// `zentorch_norm_add_norm.out`: void-returning, mutates `out` (Tensor(a!)) and
+// `residual` (Tensor(b!)). Without this shim cpp_wrapper falls back to the
+// slow `custom_op_wrapper` Python path, which costs ~70us per call -- more
+// than the kernel it wraps. Args follow the schema, so the keyword-only `out`
+// comes last.
+AOTI_TORCH_EXPORT AOTITorchError aoti_torch_cpu_zentorch_norm_add_norm_out(
+    AtenTensorHandle input, AtenTensorHandle weight,
+    AtenTensorHandle weight_residual, AtenTensorHandle residual, double epsilon,
+    const char *zentorch_op_name, AtenTensorHandle out);
+
+// In-place form: void-returning; mutates `input` and `residual`.
+AOTI_TORCH_EXPORT AOTITorchError aoti_torch_cpu_zentorch_norm_add_norm_(
+    AtenTensorHandle input, AtenTensorHandle weight,
+    AtenTensorHandle weight_residual, AtenTensorHandle residual, double epsilon,
+    const char *zentorch_op_name);
 
 // ============================================================================
 // Embedding lookup (`zentorch_embedding`). Returns a Tensor; carries `int`,

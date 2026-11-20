@@ -27,4 +27,21 @@ torch::stable::Tensor zentorch_rms_norm(const torch::stable::Tensor &input,
                                         const double &epsilon,
                                         const std::string &zentorch_op_name);
 
+// Single-call rms_norm -> fused_add_rms_norm. See RMS_norm.cpp.
+void zentorch_norm_add_norm_out(const torch::stable::Tensor &input,
+                                const torch::stable::Tensor &weight,
+                                const torch::stable::Tensor &weight_residual,
+                                torch::stable::Tensor &residual,
+                                const double &epsilon,
+                                const std::string &zentorch_op_name,
+                                torch::stable::Tensor &out);
+
+// As above, with the result written over `input` (Tensor(a!)).
+void zentorch_norm_add_norm_(torch::stable::Tensor &input,
+                             const torch::stable::Tensor &weight,
+                             const torch::stable::Tensor &weight_residual,
+                             torch::stable::Tensor &residual,
+                             const double &epsilon,
+                             const std::string &zentorch_op_name);
+
 } // namespace zentorch

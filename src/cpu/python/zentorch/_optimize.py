@@ -37,6 +37,7 @@ from ._qop_replacement import replace_with_zentorch_qops
 from ._unary_fusions import zentorch_unary_post_op_fusions
 from ._unary_binary_fusions import zentorch_unary_binary_post_op_fusions
 from ._binary_binary_fusions import zentorch_binary_binary_post_op_fusions
+from ._norm_fusions import zentorch_norm_fusions
 from ._utils import (
     _is_used_by_zentorch_qlinear,
     fused_ffn_mode,
@@ -163,6 +164,9 @@ def optimize(fx_graph):
 
     # Fusion of parallel embeddingbags
     optimized_graph = emb_ops_horizontal_fusion(optimized_graph)
+
+    # Sandwich-norm fusion
+    optimized_graph = zentorch_norm_fusions(optimized_graph)
     # constant folding the aten.full ops will avoid fusing them with zentorch_qlinear ops
     if config.freezing:
         optimized_graph = constant_fold_full_ops(optimized_graph)

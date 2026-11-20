@@ -1430,6 +1430,23 @@ class _ZentorchAddRmsNorm(_ZentorchVoidShimFallbackOutBase):
     _zen_shim_name = "aoti_torch_cpu_zentorch_add_rms_norm_"
 
 
+class _ZentorchNormAddNormOut(_ZentorchVoidShimFallbackOutBase):
+    """Lowering for `zentorch_norm_add_norm.out`.
+
+    Void return; mutates `out` `Tensor(a!)` and `residual` `Tensor(b!)` and
+    reads `input`. Same contract as `_ZentorchAddRmsNorm`.
+    """
+
+    _zen_shim_name = "aoti_torch_cpu_zentorch_norm_add_norm_out"
+
+
+class _ZentorchNormAddNormInplace(_ZentorchVoidShimFallbackOutBase):
+    """Lowering for `zentorch_norm_add_norm_` (void return; mutates `input`
+    and `residual`)."""
+
+    _zen_shim_name = "aoti_torch_cpu_zentorch_norm_add_norm_"
+
+
 class zentorch_Embedding(_ZentorchExternKernelOut):
     """Out-variant lowering for `zentorch_embedding`.
 
@@ -1651,6 +1668,7 @@ register_lowering(
     )
 )
 
+
 register_lowering(
     torch.ops.zentorch.zentorch_rms_norm.default,
     type_promotion_kind=None,
@@ -1662,12 +1680,32 @@ register_lowering(
 )
 
 register_lowering(
+    torch.ops.zentorch.zentorch_norm_add_norm_.default,
+    type_promotion_kind=None,
+)(
+    _shim_routed_handler(
+        torch.ops.zentorch.zentorch_norm_add_norm_.default,
+        _ZentorchNormAddNormInplace,
+    )
+)
+
+register_lowering(
     torch.ops.zentorch.zentorch_add_rms_norm_.default,
     type_promotion_kind=None,
 )(
     _shim_routed_handler(
         torch.ops.zentorch.zentorch_add_rms_norm_.default,
         _ZentorchAddRmsNorm,
+    )
+)
+
+register_lowering(
+    torch.ops.zentorch.zentorch_norm_add_norm.out,
+    type_promotion_kind=None,
+)(
+    _shim_routed_handler(
+        torch.ops.zentorch.zentorch_norm_add_norm.out,
+        _ZentorchNormAddNormOut,
     )
 )
 

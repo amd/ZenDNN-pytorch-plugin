@@ -105,14 +105,16 @@ class TestPatchApplication(unittest.TestCase):
         )
 
     def test_applies_RMSNorm(self):
-        """The platform's ``import_ir_kernels`` registers a zentorch IR provider
-        for the residual ``fused_add_rms_norm`` (and raises it above native);
-        the non-residual ``rms_norm`` stays on native.
+        """The platform's ``import_ir_kernels`` registers zentorch IR providers
+        for the residual ``fused_add_rms_norm`` and, unless
+        ``ZENTORCH_NORM_FUSION=0``, the non-residual ``rms_norm`` (and raises
+        both above native).
 
         vLLM calls ``import_ir_kernels`` while building its kernel config, so the
         test calls it directly instead of building a full config.
         """
         from vllm import ir
+        from zentorch._norm_fusions import norm_fusion_enabled
 
         from zentorch.vllm._platform import ZenCPUPlatform
 
@@ -122,10 +124,16 @@ class TestPatchApplication(unittest.TestCase):
             "zentorch", ir.ops.fused_add_rms_norm.impls,
             "RMSNorm: zentorch IR provider not registered for fused_add_rms_norm",
         )
-        self.assertNotIn(
-            "zentorch", ir.ops.rms_norm.impls,
-            "RMSNorm: non-residual rms_norm should stay on native",
-        )
+        if norm_fusion_enabled():
+            self.assertIn(
+                "zentorch", ir.ops.rms_norm.impls,
+                "RMSNorm: zentorch IR provider not registered for rms_norm",
+            )
+        else:
+            self.assertNotIn(
+                "zentorch", ir.ops.rms_norm.impls,
+                "RMSNorm: ZENTORCH_NORM_FUSION=0 should leave rms_norm native",
+            )
 
     def test_wna16_moe_patch_scope(self):
         """Applied until vLLM ships its own ZEN_CPU WNA16 MoE backend (0.31)."""

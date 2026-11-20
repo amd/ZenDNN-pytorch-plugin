@@ -61,6 +61,43 @@ class _AddRmsNormModule(torch.nn.Module):
         return out, res
 
 
+class _NormAddNormModule(torch.nn.Module):
+    """Clones its inputs and invokes the void-returning zentorch_norm_add_norm_
+    (residual += rms_norm(input, weight); input = rms_norm(residual,
+    weight_residual)), returning both. Under backend='zentorch' + cpp_wrapper
+    this exercises the aoti_torch_cpu_zentorch_norm_add_norm_ shim. The eager
+    forward runs the same op and serves as the reference."""
+
+    def __init__(self, weight, weight_residual, epsilon):
+        super().__init__()
+        self.register_buffer("weight", weight)
+        self.register_buffer("weight_residual", weight_residual)
+        self.epsilon = epsilon
+
+    def forward(self, input, residual):
+        out = input.clone()
+        res = residual.clone()
+        torch.ops.zentorch.zentorch_norm_add_norm_(
+            out, self.weight, self.weight_residual, res, self.epsilon
+        )
+        return out, res
+
+
+class _NormAddNormOutModule(_NormAddNormModule):
+    """Same math through the void-returning zentorch_norm_add_norm.out, which
+    reads `input`, mutates `residual` and writes `out`. Under backend='zentorch'
+    + cpp_wrapper this exercises the aoti_torch_cpu_zentorch_norm_add_norm_out
+    shim, whose keyword-only `out` comes last in the codegened call."""
+
+    def forward(self, input, residual):
+        out = torch.empty_like(input)
+        res = residual.clone()
+        torch.ops.zentorch.zentorch_norm_add_norm.out(
+            input, self.weight, self.weight_residual, res, self.epsilon, out=out
+        )
+        return out, res
+
+
 @unittest.skipIf(not has_zentorch, "ZENTORCH is not installed")
 class Test_RMS_Norm_Model(RmsNormTestCase):
     """AOTI test for the RMS-norm ops, following PyTorch's two pillars:
@@ -72,7 +109,7 @@ class Test_RMS_Norm_Model(RmsNormTestCase):
     so cpp_wrapper is set manually to True (to exercise the shim) and freeze is
     fixed False (RMS-norm has no weight-prepack path)."""
 
-    def _check_aoti(self, model, inputs):
+    def _check_aoti(self, model, inputs, shim="aoti_torch_cpu_zentorch"):
         # Pillar 1 reference: eager (the raw op runs the same kernel as the
         # shim), captured before compilation.
         eager_out = model(*inputs)
@@ -91,7 +128,7 @@ class Test_RMS_Norm_Model(RmsNormTestCase):
 
         # Pillar 2 (codegen): op lowers to its AOTI C-shim (see helper docstring).
         if do_codegen:
-            FileCheck().check("aoti_torch_cpu_zentorch").run(cpp_code)
+            FileCheck().check(shim).run(cpp_code)
         return eager_out, zentorch_out
 
     @RmsNormTestCase.hypothesis_params_rms_norm_itr(
@@ -128,6 +165,44 @@ class Test_RMS_Norm_Model(RmsNormTestCase):
             model, (self.data.rms_input, self.data.rms_residual)
         )
         # Both the normalized output and the running residual are returned.
+        self.assertEqual(zentorch_out[0], eager_out[0], atol=1e-3, rtol=1e-3)
+        self.assertEqual(zentorch_out[1], eager_out[1], atol=1e-3, rtol=1e-3)
+
+    @RmsNormTestCase.hypothesis_params_rms_norm_itr(
+        dtype_list=supported_dtypes,
+        # freeze_opt fixed False in _check_aoti; pin it.
+        freeze_list=[False],
+        # cold cpp_wrapper compile exceeds the default deadline; see
+        # test_with_freeze_opt_and_cpp_wrapper in zentorch_test_utils.
+        time_out=60000,
+    )
+    @torch.inference_mode()
+    def test_norm_add_norm_model(self, dtype):
+        weight = self.data.rms_weight
+        model = _NormAddNormModule(weight, weight.flip(0), _EPSILON).eval()
+        eager_out, zentorch_out = self._check_aoti(
+            model, (self.data.rms_input, self.data.rms_residual)
+        )
+        self.assertEqual(zentorch_out[0], eager_out[0], atol=1e-3, rtol=1e-3)
+        self.assertEqual(zentorch_out[1], eager_out[1], atol=1e-3, rtol=1e-3)
+
+    @RmsNormTestCase.hypothesis_params_rms_norm_itr(
+        dtype_list=supported_dtypes,
+        # freeze_opt fixed False in _check_aoti; pin it.
+        freeze_list=[False],
+        # cold cpp_wrapper compile exceeds the default deadline; see
+        # test_with_freeze_opt_and_cpp_wrapper in zentorch_test_utils.
+        time_out=60000,
+    )
+    @torch.inference_mode()
+    def test_norm_add_norm_out_model(self, dtype):
+        weight = self.data.rms_weight
+        model = _NormAddNormOutModule(weight, weight.flip(0), _EPSILON).eval()
+        eager_out, zentorch_out = self._check_aoti(
+            model,
+            (self.data.rms_input, self.data.rms_residual),
+            shim="aoti_torch_cpu_zentorch_norm_add_norm_out(",
+        )
         self.assertEqual(zentorch_out[0], eager_out[0], atol=1e-3, rtol=1e-3)
         self.assertEqual(zentorch_out[1], eager_out[1], atol=1e-3, rtol=1e-3)
 

@@ -529,6 +529,19 @@ def meta_zentorch_add_rms_norm_(
     return None
 
 
+@register_meta("zentorch_norm_add_norm", "out")
+def meta_zentorch_norm_add_norm_out(
+    input,
+    weight,
+    weight_residual,
+    residual,
+    epsilon,
+    zentorch_op_name="zentorch::zentorch_norm_add_norm",
+    out=None,
+):
+    return None
+
+
 @register_meta("zentorch_rms_norm")
 def meta_zentorch_rms_norm(
     input,
@@ -589,6 +602,18 @@ def meta_zentorch_gated_layer_norm_out(
     out=None,
 ):
     return
+
+
+@register_meta("zentorch_norm_add_norm_")
+def meta_zentorch_norm_add_norm_(
+    input,
+    weight,
+    weight_residual,
+    residual,
+    epsilon,
+    zentorch_op_name="zentorch::zentorch_norm_add_norm",
+):
+    return None
 
 
 @register_meta("zentorch_weight_prepack_for_linear")

@@ -885,4 +885,36 @@ AOTITorchError aoti_torch_cpu_zentorch_add_rms_norm_(
   });
 }
 
+// Void-returning, output-mutating op: `out` (Tensor(a!)) and `residual`
+// (Tensor(b!)) are written in place, no return handle.
+AOTITorchError aoti_torch_cpu_zentorch_norm_add_norm_out(
+    AtenTensorHandle input, AtenTensorHandle weight,
+    AtenTensorHandle weight_residual, AtenTensorHandle residual, double epsilon,
+    const char *zentorch_op_name, AtenTensorHandle out) {
+  ZENTORCH_AOTI_SHIM({
+    auto out_stable = stable_from_handle(out);
+    auto input_stable = stable_from_handle(input);
+    auto weight_stable = stable_from_handle(weight);
+    auto weight_residual_stable = stable_from_handle(weight_residual);
+    auto residual_stable = stable_from_handle(residual);
+    zentorch::zentorch_norm_add_norm_out(
+        input_stable, weight_stable, weight_residual_stable, residual_stable,
+        epsilon, zentorch_op_name, out_stable);
+  });
+}
+
+AOTITorchError aoti_torch_cpu_zentorch_norm_add_norm_(
+    AtenTensorHandle input, AtenTensorHandle weight,
+    AtenTensorHandle weight_residual, AtenTensorHandle residual, double epsilon,
+    const char *zentorch_op_name) {
+  ZENTORCH_AOTI_SHIM({
+    auto input_stable = stable_from_handle(input);
+    auto residual_stable = stable_from_handle(residual);
+    zentorch::zentorch_norm_add_norm_(input_stable, stable_from_handle(weight),
+                                      stable_from_handle(weight_residual),
+                                      residual_stable, epsilon,
+                                      zentorch_op_name);
+  });
+}
+
 } // extern "C"

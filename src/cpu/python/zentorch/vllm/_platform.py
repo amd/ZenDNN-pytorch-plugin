@@ -73,11 +73,12 @@ def _create_platform():
             if register_zentorch_ir_norm_impls():
                 from vllm import ir
 
-                # Only fused_add_rms_norm has a zentorch provider (non-residual
-                # rms_norm stays on native); advertise it iff it registered.
-                op = getattr(ir.ops, "fused_add_rms_norm", None)
-                if op is not None and "zentorch" in op.impls:
-                    priorities["fused_add_rms_norm"] = ["zentorch", "native"]
+                # ZENTORCH_NORM_FUSION=0 leaves rms_norm unregistered.
+                # Advertise each iff it actually registered.
+                for name in ("fused_add_rms_norm", "rms_norm"):
+                    op = getattr(ir.ops, name, None)
+                    if op is not None and "zentorch" in op.impls:
+                        priorities[name] = ["zentorch", "native"]
 
             return IrOpPriorityConfig.with_default(["native"], **priorities)
 
