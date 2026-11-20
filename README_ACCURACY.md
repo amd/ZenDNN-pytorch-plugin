@@ -60,6 +60,28 @@ lm_eval --model vllm \
     --output_path <output_path>
 ```
 
+#### GSM8K 400-sample subset
+
+[`benchmark/accuracy/gsm8k/gsm8k_mince_n400_seed42.json`](benchmark/accuracy/gsm8k/gsm8k_mince_n400_seed42.json) lists 400 of the 1319 GSM8K test items, selected with [Quark MINCE](https://github.com/amd/Quark/blob/313cb0b78ef364cb937598bc3431c46e28a226f4/quark/contrib/mince/docs/example_quark_torch_mince.rst) (random strategy, seed 42). MINCE sized it on the per-item BF16 GSM8K logs of 17 models and settled on 400 under its default threshold (tau = 1 point). The frozen subset itself scored within 2.8 points of the full set on all 17 models, on both native and zentorch runs. Use it for quick regression checks at about 30% of the full-set runtime. Pass the file to `--samples` and keep every other flag the same as the full run:
+
+```bash
+lm_eval --model vllm \
+    --model_args pretrained=<model_name>,dtype=bfloat16,max_model_len=4096 \
+    --tasks gsm8k \
+    --batch_size auto \
+    --trust_remote_code \
+    --num_fewshot 5 \
+    --gen_kwargs "max_gen_toks=2048" \
+    --log_samples \
+    --output_path <output_path> \
+    --apply_chat_template \
+    --samples benchmark/accuracy/gsm8k/gsm8k_mince_n400_seed42.json
+```
+
+The log should report `gsm8k: Evaluating on 400 examples`. `--samples` cannot be combined with `--limit`.
+
+> **Note:** Compare subset scores only with other subset scores. lm-eval draws the 5 few-shot examples for each question from one seeded stream (`--seed`, default 1234) in evaluation order, so a question gets different few-shot examples in a subset run than in a full run. Subset runs are reproducible with each other as long as `--seed` and `--num_fewshot` are unchanged.
+
 ### 2. MMMU (Vision-Language)
 
 [MMMU](https://github.com/EleutherAI/lm-evaluation-harness/tree/v0.4.12/lm_eval/tasks/mmmu) — Massive Multi-discipline Multimodal Understanding benchmark. Uses the `vllm-vlm` model type for multimodal (text+image) tasks.
@@ -169,6 +191,7 @@ The GSM8K and ChartQA tasks are inline with the accuracy benchmarks that vLLM us
 - [LM Evaluation Harness (GitHub)](https://github.com/EleutherAI/lm-evaluation-harness/tree/v0.4.12)
 - [v0.4.12 Release](https://github.com/EleutherAI/lm-evaluation-harness/tree/v0.4.12)
 - [GSM8K Task Config](https://github.com/EleutherAI/lm-evaluation-harness/tree/v0.4.12/lm_eval/tasks/gsm8k)
+- [Quark MINCE: Compact Evaluation via Monte-Carlo Subset Sizing](https://github.com/amd/Quark/blob/313cb0b78ef364cb937598bc3431c46e28a226f4/quark/contrib/mince/docs/example_quark_torch_mince.rst) ([arXiv:2606.22826](https://arxiv.org/abs/2606.22826))
 - [MMMU Task Config](https://github.com/EleutherAI/lm-evaluation-harness/tree/v0.4.12/lm_eval/tasks/mmmu)
 - [ChartQA Task Config](https://github.com/EleutherAI/lm-evaluation-harness/tree/v0.4.12/lm_eval/tasks/chartqa)
 - [LMMS-Eval (GitHub)](https://github.com/EvolvingLMMs-Lab/lmms-eval)
