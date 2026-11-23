@@ -12,7 +12,9 @@ fresh prefills and cached-prefix prefills use the same op with packed
 (column-major ``[head_dim, block_size]`` for VEC and the other non-AMX
 kernels); values stay token-major. AMX tiles stay on native attention.
 An fp8 KV cache (uint8 in vLLM) is read through a float8 view and multiplied
-by the layer's k/v scale. Decode stays on the paged CPU kernel.
+by the layer's k/v scale. This step's K/V get the same fp8 round trip as the
+cache writer, because the paged kernel attends the stored values. Decode
+stays on the paged CPU kernel.
 
 ``ZENTORCH_SDPA=0`` opts out.
 A vLLM that already records ``_record_prefill_split`` is left alone.
@@ -48,6 +50,24 @@ _FP8_KV_CACHE_DTYPES = {
 def fp8_kv_cache_dtype(kv_cache_dtype: str | None) -> torch.dtype | None:
     """The float8 dtype behind a uint8 KV cache, or None for an unquantized one."""
     return _FP8_KV_CACHE_DTYPES.get(kv_cache_dtype or "auto")
+
+
+def _fp8_round_trip(
+    tensor: torch.Tensor, fp8_dtype: torch.dtype, scale: float
+) -> torch.Tensor:
+    """``tensor`` as the CPU cache writer stores it, read back like a cached prefix.
+
+    The writer stores ``fp8(float(x) * (1 / scale))`` with the reciprocal in
+    fp32, rounding to nearest even and saturating at the fp8 maximum.
+    """
+    scaled = tensor
+    if scale != 1.0:
+        scaled = tensor.float() * (1.0 / torch.tensor(scale, dtype=torch.float32))
+    limit = torch.finfo(fp8_dtype).max
+    out = scaled.clamp(-limit, limit).to(fp8_dtype).to(tensor.dtype)
+    if scale != 1.0:
+        out.mul_(scale)
+    return out
 
 
 def should_use_zentorch_prefill_sdpa(
@@ -313,8 +333,8 @@ def zentorch_prefill_sdpa(
 
     Returns ``False`` when a cached prefix is not fully present in the block
     table. The caller must run native attention for that request.
-    ``k_scale``/``v_scale`` are applied only to a cached prefix read from an
-    fp8 ``kv_cache_dtype``, matching vLLM's dequant of that cache.
+    With an fp8 ``kv_cache_dtype``, ``k_scale``/``v_scale`` dequantize a cached
+    prefix, and this step's K/V are rounded through fp8 to match the cache.
     """
     # None and -1 are "no window". A positive width is the ZenDNN width.
     window = 0 if sliding_window is None or sliding_window < 0 else sliding_window
@@ -342,6 +362,11 @@ def zentorch_prefill_sdpa(
     prefill_key = key[first_token:end_token]
     prefill_value = value[first_token:end_token]
     prefill_output = output[first_token:end_token]
+    fp8_dtype = fp8_kv_cache_dtype(kv_cache_dtype)
+    if fp8_dtype is not None:
+        # The paged kernel attends what an fp8 cache stores, not the bf16 K/V.
+        prefill_key = _fp8_round_trip(prefill_key, fp8_dtype, k_scale)
+        prefill_value = _fp8_round_trip(prefill_value, fp8_dtype, v_scale)
     if num_extend_reqs == 0 and query_lens == seq_lens and len(set(seq_lens)) == 1:
         _uniform_sdpa(
             prefill_query,
@@ -369,7 +394,6 @@ def zentorch_prefill_sdpa(
         )
         return True
 
-    fp8_dtype = fp8_kv_cache_dtype(kv_cache_dtype)
     if fp8_dtype is not None:
         key_cache = key_cache.view(fp8_dtype)
         value_cache = value_cache.view(fp8_dtype)
