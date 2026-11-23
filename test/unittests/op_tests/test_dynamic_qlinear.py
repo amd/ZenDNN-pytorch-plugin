@@ -104,7 +104,7 @@ class Test_DynamicQLinear(QLinearTestCase):
 
         prepacked_weight = (
             torch.ops.zentorch.zentorch_weight_prepack_for_dynamic_qlinear(
-                weight_int8, False
+                weight_int8, False, per_token_src_scale=True
             )
         )
         out_prepacked = torch.ops.zentorch.zentorch_dynamic_qlinear(

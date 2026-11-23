@@ -64,7 +64,7 @@ class Test_Qlinear(QLinearTestCase):
 
         prepacked_weight = (
             torch.ops.zentorch.zentorch_weight_prepack_for_dynamic_qlinear(
-                weight, input_zero_points is not None
+                weight, input_zero_points is not None, per_token_src_scale=False
             )
         )
         zen_output_prepacked = torch.ops.zentorch.zentorch_qlinear(

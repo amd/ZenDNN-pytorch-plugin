@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2025-2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # ******************************************************************************
 
@@ -31,7 +31,7 @@ def zentorch_eltwise_binary_fusions(fx_graph):
             node_next = next(iter(node.users))
             if node_next.target == at_ops.add.Tensor and node_next == node.next:
                 logger.info(
-                    "Fusing the %s->%s" " in fx graph.", node.target, node_next.target
+                    "Fusing the %s->%s in fx graph.", node.target, node_next.target
                 )
                 # fuse bmm and add only if dims of bmm and add is same
                 should_add_be_fused = all(

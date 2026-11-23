@@ -142,7 +142,7 @@ def zentorch_weight_prepack_for_qlinear_replacement(
     ) -> torch.Tensor:
         counters["zentorch"]["zentorch_weight_prepack_for_dynamic_qlinear"] += 1
         weight_prepacked = zentorch.zentorch_weight_prepack_for_dynamic_qlinear(
-            weight, input_zero_points_defined
+            weight, input_zero_points_defined, per_token_src_scale=False
         )
         return zentorch.zentorch_qlinear(
             input,
@@ -216,7 +216,7 @@ def zentorch_weight_prepack_for_qlinear_mul_add_replacement(
     ) -> torch.Tensor:
         counters["zentorch"]["zentorch_weight_prepack_for_dynamic_qlinear"] += 1
         weight_prepacked = zentorch.zentorch_weight_prepack_for_dynamic_qlinear(
-            weight, input_zero_points_defined
+            weight, input_zero_points_defined, per_token_src_scale=False
         )
         return zentorch.zentorch_qlinear_mul_add(
             input,
@@ -282,7 +282,7 @@ def zentorch_weight_prepack_for_dynamic_qlinear_replacement(
         # zentorch_dynamic_qlinear takes no input zero points; its per-token
         # activation quantization is symmetric, so the source dtype is s8.
         weight_prepacked = zentorch.zentorch_weight_prepack_for_dynamic_qlinear(
-            args[1], False
+            args[1], False, per_token_src_scale=True
         )
         return zentorch.zentorch_dynamic_qlinear(
             args[0], weight_prepacked, *args[2:], **new_kwargs

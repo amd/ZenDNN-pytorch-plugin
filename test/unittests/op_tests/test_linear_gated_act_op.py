@@ -169,7 +169,7 @@ class Test_Linear_Gated_Act(GroupMatmulTestCase):
         dq_w13 = w13.float() * w13_scale.unsqueeze(1)
         # The frozen-graph weight prepack pass prepacks DA8W8 weights this way.
         prepacked = torch.ops.zentorch.zentorch_weight_prepack_for_dynamic_qlinear(
-            w13.clone(), False
+            w13.clone(), False, per_token_src_scale=True
         )
         for activation in GATED_ACTIVATIONS:
             ref = self._apply_gated_activation(

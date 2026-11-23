@@ -49,7 +49,8 @@ void clear_zendnn_weight_caches() {
 // AOCL picks its reorder routine per (wei_dtype, src_dtype) pair.
 torch::stable::Tensor
 prepack_weight_for_blocked_matmul_stable(const torch::stable::Tensor &weight_in,
-                                         const data_type_t src_dtype) {
+                                         const data_type_t src_dtype,
+                                         const int64_t sym_group_size = 0) {
   const torch::stable::Tensor weight = torch::stable::contiguous(weight_in);
 
   // Matmul weight B = weight.t() = [K, N] = [in_features, out_features];
@@ -81,7 +82,7 @@ prepack_weight_for_blocked_matmul_stable(const torch::stable::Tensor &weight_in,
   rp.prepack.N = N;
   rp.prepack.ldb = ldb;
   rp.prepack.transposed = transposed;
-  rp.prepack.sym_group_size = 0;
+  rp.prepack.sym_group_size = static_cast<int>(sym_group_size);
 
   // Step 1: query the (64B-aligned) prepacked buffer size.
   const size_t reorder_bytes =
@@ -128,7 +129,7 @@ zentorch_weight_prepack_for_linear(const torch::stable::Tensor &weight,
 
 torch::stable::Tensor zentorch_weight_prepack_for_dynamic_qlinear(
     const torch::stable::Tensor &weight, bool input_zero_points_defined,
-    const std::string & /*zentorch_op_name*/) {
+    bool per_token_src_scale, const std::string & /*zentorch_op_name*/) {
   ZENTORCH_CHECK(weight.dim() == 2,
                  "Weight tensor must be 2D for qlinear layer prepacking, got ",
                  weight.dim(), "D tensor.");
@@ -144,8 +145,19 @@ torch::stable::Tensor zentorch_weight_prepack_for_dynamic_qlinear(
   const c10::ScalarType src_dtype =
       input_zero_points_defined ? c10::kByte : c10::kChar;
 
-  return prepack_weight_for_blocked_matmul_stable(weight,
-                                                  get_zendnnl_dtype(src_dtype));
+  // Per-token DA8W8 has no u8 source, so zero points cannot be combined with
+  // it. Fail instead of quietly returning the u8 pack.
+  ZENTORCH_CHECK(!(per_token_src_scale && input_zero_points_defined),
+                 "per_token_src_scale with input_zero_points_defined is not "
+                 "supported by DA8W8 prepack.");
+
+  // Per-token DA8W8: the activation scale is per token, and this op never
+  // sees it. The weight scale is per output channel, so group size K (one
+  // group per full row) matches that per-channel weight scale.
+  const int64_t sym_group_size =
+      per_token_src_scale && !input_zero_points_defined ? weight.size(1) : 0;
+  return prepack_weight_for_blocked_matmul_stable(
+      weight, get_zendnnl_dtype(src_dtype), sym_group_size);
 }
 
 // Re-allocates an [E, N, K] int8 expert weight with slack after every expert.
@@ -190,7 +202,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(zentorch, m) {
         "str zentorch_op_name='zentorch::zentorch_weight_prepack_for_linear') "
         "-> Tensor");
   m.def("zentorch_weight_prepack_for_dynamic_qlinear(Tensor weight, "
-        "bool input_zero_points_defined=False, str "
+        "bool input_zero_points_defined, bool per_token_src_scale, str "
         "zentorch_op_name='zentorch::zentorch_weight_prepack_for_dynamic_"
         "qlinear') "
         "-> Tensor");

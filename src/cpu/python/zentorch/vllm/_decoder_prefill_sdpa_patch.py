@@ -644,7 +644,7 @@ def _do_patch_prefill_sdpa() -> bool:
     CPUAttentionMetadataBuilder.build = _build
     setattr(CPUAttentionBackendImpl, _PATCH_MARKER, True)
     logger.info(
-        "[zentorch] Patched CPUAttentionBackendImpl " "-> zentorch_sdpa.out (prefill)"
+        "[zentorch] Patched CPUAttentionBackendImpl -> zentorch_sdpa.out (prefill)"
     )
     return True
 
