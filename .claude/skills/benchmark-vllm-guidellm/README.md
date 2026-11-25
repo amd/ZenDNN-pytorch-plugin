@@ -14,6 +14,8 @@ The agent workflow (stages, the one-time patch setup and its expected conflicts)
 
 For cross-instance KV-cache sharing (a shared LMCache server over zero-copy SHM vs vLLM's per-instance prefix caching), see [LMCACHE.md](LMCACHE.md). It covers enabling it (`--lmcache`), the recommended settings, and NUMA sizing.
 
+For the recommended settings (the common ones, those of each model category for performance and accuracy runs, and this skill's GuideLLM harness settings), see [RECOMMENDED_SETTINGS.md](RECOMMENDED_SETTINGS.md).
+
 ## Architecture
 
 ```
@@ -910,6 +912,7 @@ benchmark-vllm-guidellm/
 ├── SKILL.md                            # agent workflow
 ├── README.md                           # this file
 ├── LMCACHE.md                          # KV-cache sharing guide (APC / LMCache SHM)
+├── RECOMMENDED_SETTINGS.md             # recommended settings: common, per model category, GuideLLM harness
 ├── patches/
 │   ├── vllm-cpu-perf-eval.patch        # core fixes for the external-endpoint flow
 │   ├── embedding.patch                 # -w embedding fixes (stack on top, --3way)

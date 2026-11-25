@@ -41,8 +41,10 @@ perf-eval ansible playbooks against `http://localhost:8080`, tears the stack
 down and drops the page cache.
 
 [README.md](README.md) next to this file is the user-facing reference: every
-script flag, example CPU layouts and the full troubleshooting list. This file is
-the agent workflow.
+script flag, example CPU layouts and the full troubleshooting list.
+[RECOMMENDED_SETTINGS.md](RECOMMENDED_SETTINGS.md) holds the recommended
+settings: common ones, per model category for performance and accuracy runs,
+and this skill's GuideLLM harness settings. This file is the agent workflow.
 
 ## Sections
 - [Setup (one time)](#setup-one-time)
@@ -144,8 +146,11 @@ check it out again rather than resolving new conflicts by hand.
 
 ## Golden rule: confirm, then dry-run
 
-Walk the user through Stages 1-5 **one at a time**, offering the default at
-each. Run nothing until the Stage 6 confirmation. `run_sweep.sh --dry-run`
+Walk the user through Stages 1-5 **one at a time**. At each, offer the value
+[RECOMMENDED_SETTINGS.md](RECOMMENDED_SETTINGS.md) gives for the model's
+category and machine, or the script default where the file has none, and say
+when a choice departs from the file. Run nothing until the Stage 6
+confirmation. `run_sweep.sh --dry-run`
 runs every pre-flight check and prints every `start.sh` and `ansible-playbook`
 command without starting a container, calling ansible or touching `sudo`. It is
 safe with `HF_TOKEN` and `VLLM_IMAGE` unset, so always show it before the real
@@ -191,6 +196,10 @@ error.
 Each mode is written the same way, `-w <mode>` once, with an env var choosing
 the variant: `VISION_WORKLOADS`, `EMBEDDING_SCENARIO`, `AUDIO_SCENARIO`.
 
+The recommended workloads are `-w code` for LLMs, `-w vision` (`vqa`) for
+vision-language models, the default `transcription-throughput` scenario for
+audio, and `EMBEDDING_SCENARIO=latency` for embedding.
+
 Vision is the one exception to "one mode per invocation". A VLM request is just
 a chat request that also carries an image, so it uses the same playbook,
 endpoint and results layout as the generative mode, which means `-w vision` is
@@ -230,6 +239,12 @@ for the largest selected workload, though (see Stage 4).
   and `[A-Za-z0-9-]` only.
 - Custom modelling code (e.g. `nomic-embed-text-v1.5`): `EXTRA_VLLM_ARGS="--trust-remote-code"`.
   `EXTRA_VLLM_ARGS` is appended verbatim to every `vllm serve`.
+- Per-model flags (`--language-model-only` for Qwen3.5/3.6/3.8, the Mistral
+  tokenizer flags, `--runner pooling --trust-remote-code` for every embedding
+  model) are listed per category in
+  [RECOMMENDED_SETTINGS.md](RECOMMENDED_SETTINGS.md). `EXTRA_VLLM_ARGS` applies
+  to every `-m` of an invocation, so give models with different flags their own
+  invocation.
 - `-d/--dtype`: `bfloat16` by default, `half` for fp16; `DTYPE=""` omits the flag.
 - gpt-oss models need the tiktoken `o200k_base` vocab offline. `start.sh`
   pre-fetches it and the compose file points the instances at it automatically.
@@ -267,6 +282,12 @@ To test in-container env vars without editing scripts, set
 `"export ZENDNNL_MATMUL_WEIGHT_CACHE=2 &&"`.
 
 ## Stage 4: stack layout and memory
+
+Offer the host's layout from
+[Machine layouts](RECOMMENDED_SETTINGS.md#machine-layouts) (SI 1 x 32, Turin MI
+4 x 32, Venice MI 8 x 32) and the category's `VLLM_KV_CACHE_SPACE` (12 GiB for
+LLM and vision-language, 10 for audio, 4 for embedding). The defaults below are
+the scripts' own.
 
 | Variable / flag | Default | Meaning |
 |-----------------|---------|---------|
@@ -371,6 +392,16 @@ Llama-3.1-8B would not fit the KV cache). Pre-flight estimates the fit as
 cache, so it is reported unverified until the model has been downloaded.
 
 ## Stage 5: load parameters
+
+Offer the recommended load first: for LLM and vision-language, 32 requests per
+instance (`GUIDELLM_RATES` = 32 x instances: `[32]` SI, `[128]` Turin MI,
+`[256]` Venice MI) over the model's window from
+[BatchMode windows](RECOMMENDED_SETTINGS.md#batchmode-windows). For real-time
+(`-w chat`), offer the model's levels and windows from
+[Real-time concurrency](RECOMMENDED_SETTINGS.md#real-time-concurrency) and
+[Real-time windows](RECOMMENDED_SETTINGS.md#real-time-windows). Audio and
+embedding loads are in their sections of
+[RECOMMENDED_SETTINGS.md](RECOMMENDED_SETTINGS.md).
 
 Generative mode (embedding and audio have their own knobs, below):
 
@@ -507,6 +538,11 @@ stack. Set `EMBEDDING_NUM_PROMPTS` to at least 20x the largest concurrency
 (3920 for the latency scenario, or 20x the top `EMBEDDING_CONCURRENCIES`
 level); pre-flight warns below that.
 
+The recommended embedding load ([Embedding runs](RECOMMENDED_SETTINGS.md#embedding-runs))
+is 8 requests per instance with 1024-token input, and `run_sweep.sh` cannot set
+either yet: the latency scenario always runs 16-196 at 512 tokens. Tell the user
+before running that those points are not comparable with the recommended ones.
+
 Nothing asserts that zentorch supports BERT-style encoders. With a stack up,
 confirm the runner loaded before a long sweep; if it fails, retry with
 `--native` to separate zentorch from vLLM-CPU:
@@ -531,6 +567,10 @@ endpoint. Whisper is encoder-decoder, so `-w audio` also sets stack defaults
 `VLLM_KV_CACHE_SPACE=4`. The old V1 workaround (`VLLM_USE_V2_MODEL_RUNNER=0`)
 is no longer set: vLLM 0.34 removed Model Runner V1 and refuses to start with
 it. The zentorch image ships `vllm[audio]`, so no audio image is built.
+
+Recommended audio runs ([Audio runs](RECOMMENDED_SETTINGS.md#audio-runs)) use GuideLLM
+v0.8.1, not the v0.7.2 the pinned perf-eval commit defaults to, so export
+`GUIDELLM_CONTAINER_IMAGE=ghcr.io/vllm-project/guidellm:v0.8.1` for them.
 
 ```bash
 AUDIO_SCENARIO=quick-test scripts/run_sweep.sh -w audio -N 1 -m "openai/whisper-tiny | whisper-tiny"
@@ -864,6 +904,7 @@ several sweeps can be concatenated and plotted against instance count.
 .claude/skills/benchmark-vllm-guidellm/
   SKILL.md                         # this file (agent workflow)
   README.md                        # user reference: flags, CPU layouts, troubleshooting
+  RECOMMENDED_SETTINGS.md          # recommended settings: common, per model category, GuideLLM harness
   LMCACHE.md                       # KV-cache sharing guide (APC / LMCache SHM)
   scripts/
     run_sweep.sh                   # entry point: pre-flight, models x variants x workloads
