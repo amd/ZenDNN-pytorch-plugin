@@ -249,8 +249,10 @@ in place of `llm-benchmark-concurrent-load.yml` against `/v1/chat/completions`.
 
 Whisper is an encoder-decoder model, so unlike embedding `-w audio` also sets a
 few **stack-side** defaults before calling `start.sh` (all env-overridable):
-`--max-model-len 448`, `--trust-remote-code`, `VLLM_KV_CACHE_SPACE=4`, and the
-V1-engine CPU workaround `VLLM_USE_V2_MODEL_RUNNER=0`. The zentorch image already
+`--max-model-len 448`, `--trust-remote-code` and `VLLM_KV_CACHE_SPACE=4`. vLLM
+0.34 removed Model Runner V1 and refuses to start with
+`VLLM_USE_V2_MODEL_RUNNER=0`, so the old V1 workaround is no longer set; older
+images can still pass it through `AUDIO_VLLM_ENV`. The zentorch image already
 ships `vllm[audio]`, so no audio image is built (`vllm_audio_deps_bundled=true`).
 
 ```bash
@@ -280,7 +282,7 @@ When no `-m` is given, the default model is `openai/whisper-small`.
 | `AUDIO_SCENARIO` | `transcription-throughput` | Scenario from `tests/audio-models/`: `transcription-throughput` (sequential + concurrent-2/4/8), `transcription-latency`, `transcription-quality` (WER/CER), `audio-duration-scaling`, `constant-rate-stress`, `format-comparison`, `quick-test` |
 | `AUDIO_NUM_FILES` | *(scenario default)* | Files per stage; unset inherits the scenario YAML's `num_samples` |
 | `AUDIO_P95_TARGET` | `2.0` | P95 latency target (s) used by the playbook's enterprise report |
-| `AUDIO_VLLM_ENV` | `export VLLM_USE_V2_MODEL_RUNNER=0 &&` | In-container env prefix folded into `SET_ENV_VAR_BEFORE_VLLM_SERVE`; set `""` to drop the V1 CPU workaround |
+| `AUDIO_VLLM_ENV` | *(empty)* | In-container env prefix folded into `SET_ENV_VAR_BEFORE_VLLM_SERVE`. Images older than vLLM 0.34 that need the V1 runner can set `export VLLM_USE_V2_MODEL_RUNNER=0 &&`; vLLM 0.34 refuses it |
 | `VLLM_MAX_MODEL_LEN` | `448` | Whisper context window |
 | `VLLM_KV_CACHE_SPACE` | `4` | GiB; encoder-decoder holds little KV, so the 90 GiB generative default is dropped |
 
@@ -305,6 +307,8 @@ plotted against instance count:
 
 ```bash
 python3 extract_audio_metrics.py results/audio-models -o audio-sweep.csv
+```
+
 ### Embedding models (`-w embedding`)
 
 Requires `embedding.patch` on the clone, on top of the main patch. It overlaps
@@ -352,6 +356,8 @@ When no `-m` is given, the default list is `granite-en-r2` and `nomic-v15`.
 |---|---|---|
 | `EMBEDDING_SCENARIO` | `all` | `baseline` (rate `inf`, then 25/50/75 % of the measured max), `latency` (concurrency 16/32/64/128/196), or `all` for both |
 | `EMBEDDING_NUM_PROMPTS` | *(repo default)* | Requests per measurement point; unset inherits `benchmark-tools.yml`'s `num_prompts` (250) |
+| `EMBEDDING_CONCURRENCIES` | *(role default: 16/32/64/128/196)* | Latency-scenario concurrency levels, comma- or space-separated, e.g. `8` or `8,32,64`; needs `EMBEDDING_SCENARIO=latency`. Concurrency is across all instances, so 8 per instance is `8` for `-N 1`, `32` for `-N 4` |
+| `EMBEDDING_INPUT_LEN` | *(role default: 512)* | Random input tokens per request. Unless `VLLM_MAX_MODEL_LEN` is set, `--max-model-len` becomes this plus `MAX_MODEL_LEN_HEADROOM` (128) |
 | `EMBEDDING_BENCH_CPUS` | `16-31` | `--cpuset-cpus` for the load-generator container |
 | `EMBEDDING_BENCH_NUMA` | *(unset — all nodes)* | `--cpuset-mems` for the load generator |
 | `EMBEDDING_BENCH_BINARY` | `vllm` | Path to the `vllm` CLI inside the load-generator image (upstream's default is `/opt/venv/bin/vllm`) |
@@ -364,8 +370,21 @@ no time-based stop (there is no GuideLLM `max_seconds` equivalent): a point runs
 for `num_prompts / RPS` seconds. Upstream's default of 250 finishes in about a
 second against a multi-instance stack — pure ramp, no steady state — and the
 concurrency-196 latency point would be 1.3 waves. For the latency points, set it
-to at least 20× the largest concurrency level (3920); the pre-flight warns when a
-value you set is below that.
+to at least 20× the largest concurrency level (3920, or 20× the top
+`EMBEDDING_CONCURRENCIES` level); the pre-flight warns when a value you set is
+below that.
+
+The load of the ZenDNN 6.1 blog embedding runs: 8 requests in flight per
+instance and 1024-token inputs. This sets only the load; per-model serve flags
+(for example `--runner pooling --trust-remote-code` for functiongemma and
+harrier) go in `EXTRA_VLLM_ARGS`.
+
+```bash
+EMBEDDING_SCENARIO=latency EMBEDDING_CONCURRENCIES=8 EMBEDDING_INPUT_LEN=1024 \
+EMBEDDING_NUM_PROMPTS=2000 VLLM_MAX_MODEL_LEN=2048 \
+  ./run_sweep.sh -w embedding -N 1 --no-mem-limit \
+    -m "RedHatAI/embeddinggemma-300m | embgemma-300m"
+```
 
 Results land under `results/embedding/`, one directory per run:
 

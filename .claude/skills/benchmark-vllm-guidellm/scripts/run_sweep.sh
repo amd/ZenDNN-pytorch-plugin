@@ -392,7 +392,7 @@ fi
 #
 # Whisper is an encoder-decoder model with its own serve requirements, so unlike
 # embedding this DOES set a few stack-side defaults (max-model-len, trust-remote-
-# code, the V1 CPU workaround). All remain env-overridable.
+# code, KV cache size). All remain env-overridable.
 #
 # Both "-w audio" and "BASE_WORKLOAD=audio" reach this.
 IS_AUDIO=false
@@ -432,11 +432,13 @@ AUDIO_NUM_FILES="${AUDIO_NUM_FILES:-}"
 # P95 latency target (seconds) for the enterprise report the playbook prints.
 AUDIO_P95_TARGET="${AUDIO_P95_TARGET:-2.0}"
 
-# vLLM v0.25.1's V1 engine has CPU encoder-decoder bugs; the guide's workaround
-# is to disable it. Folded into SET_ENV_VAR_BEFORE_VLLM_SERVE so it runs INSIDE
-# the container (before "vllm serve"). Set AUDIO_VLLM_ENV="" to drop it once vLLM
-# fixes the V1 CPU path.
-AUDIO_VLLM_ENV="${AUDIO_VLLM_ENV:-export VLLM_USE_V2_MODEL_RUNNER=0 &&}"
+# Extra in-container env prefix for audio runs, folded into
+# SET_ENV_VAR_BEFORE_VLLM_SERVE so it runs INSIDE the container (before "vllm
+# serve"). Empty by default: vLLM 0.34 removed Model Runner V1 and refuses to
+# start with VLLM_USE_V2_MODEL_RUNNER set to anything but 1. Images older than
+# 0.34 that need the V1 runner for Whisper can set
+# AUDIO_VLLM_ENV="export VLLM_USE_V2_MODEL_RUNNER=0 &&".
+AUDIO_VLLM_ENV="${AUDIO_VLLM_ENV:-}"
 
 if $IS_AUDIO; then
     if (( ${#CLI_MODELS[@]} == 0 )); then
@@ -467,7 +469,7 @@ if $IS_AUDIO; then
     # Encoder-decoder KV cache is tiny; the 90 GiB generative default is wasteful.
     VLLM_KV_CACHE_SPACE="${VLLM_KV_CACHE_SPACE:-4}"
 
-    # Prepend the V1 workaround to the in-container env prefix.
+    # Prepend AUDIO_VLLM_ENV, when set, to the in-container env prefix.
     if [[ -n "$AUDIO_VLLM_ENV" && "${SET_ENV_VAR_BEFORE_VLLM_SERVE:-}" != *"VLLM_USE_V2_MODEL_RUNNER"* ]]; then
         SET_ENV_VAR_BEFORE_VLLM_SERVE="$AUDIO_VLLM_ENV ${SET_ENV_VAR_BEFORE_VLLM_SERVE:-}"
     fi
@@ -545,6 +547,57 @@ EMBEDDING_BENCH_NUMA="${EMBEDDING_BENCH_NUMA:-}"
 # vllm-openai-cpu layout (/opt/venv/bin/vllm); the zentorch image has it on PATH.
 EMBEDDING_BENCH_BINARY="${EMBEDDING_BENCH_BINARY:-vllm}"
 
+# Concurrency levels of the latency scenario (comma- or space-separated, e.g.
+# "8" or "8,32,64") and tokens per request. Unset keeps the role's own values:
+# latency.yml's concurrency_levels (16/32/64/128/196) and
+# embedding_random_input_len's default(512). Both go in as extra-vars, which
+# take precedence over the role's set_fact and default(). Only latency.yml reads
+# concurrency_levels, so EMBEDDING_CONCURRENCIES needs EMBEDDING_SCENARIO=latency.
+EMBEDDING_CONCURRENCIES="${EMBEDDING_CONCURRENCIES:-}"
+EMBEDDING_INPUT_LEN="${EMBEDDING_INPUT_LEN:-}"
+EMBEDDING_CONC_JSON=""
+EMBEDDING_MAX_CONCURRENCY=196
+for _v in EMBEDDING_CONCURRENCIES EMBEDDING_INPUT_LEN; do
+    if [[ -n "${!_v}" ]] && ! $IS_EMBEDDING; then
+        echo "WARNING: $_v is set but this is not an embedding run; ignoring it." >&2
+        printf -v "$_v" '%s' ""
+    fi
+done
+unset _v
+if [[ -n "$EMBEDDING_CONCURRENCIES" ]]; then
+    if [[ "$EMBEDDING_SCENARIO" != "latency" ]]; then
+        echo "ERROR: EMBEDDING_CONCURRENCIES needs EMBEDDING_SCENARIO=latency" \
+             "(got '$EMBEDDING_SCENARIO'); only the latency scenario reads the levels." >&2
+        exit 1
+    fi
+    EMBEDDING_MAX_CONCURRENCY=0
+    read -r -a _levels <<< "${EMBEDDING_CONCURRENCIES//,/ }"
+    for _c in "${_levels[@]}"; do
+        if [[ ! "$_c" =~ ^[1-9][0-9]*$ ]]; then
+            echo "ERROR: EMBEDDING_CONCURRENCIES entry '$_c' is not a positive integer." >&2
+            exit 1
+        fi
+        if [[ ",$EMBEDDING_CONC_JSON," == *",$_c,"* ]]; then
+            echo "ERROR: EMBEDDING_CONCURRENCIES lists level $_c twice." >&2
+            exit 1
+        fi
+        EMBEDDING_CONC_JSON+="${EMBEDDING_CONC_JSON:+,}$_c"
+        if (( _c > EMBEDDING_MAX_CONCURRENCY )); then
+            EMBEDDING_MAX_CONCURRENCY=$_c
+        fi
+    done
+    unset _c _levels
+    if [[ -z "$EMBEDDING_CONC_JSON" ]]; then
+        echo "ERROR: EMBEDDING_CONCURRENCIES='$EMBEDDING_CONCURRENCIES' lists no levels." >&2
+        exit 1
+    fi
+fi
+EMBEDDING_LEVELS="${EMBEDDING_CONC_JSON//,/ }"
+if [[ -n "$EMBEDDING_INPUT_LEN" && ! "$EMBEDDING_INPUT_LEN" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: EMBEDDING_INPUT_LEN must be a positive integer, got '$EMBEDDING_INPUT_LEN'." >&2
+    exit 1
+fi
+
 if $IS_EMBEDDING; then
     if (( ${#CLI_MODELS[@]} == 0 )); then
         MODELS=("${EMBEDDING_MODELS[@]}")
@@ -553,6 +606,14 @@ if $IS_EMBEDDING; then
     # Pooling models hold no KV cache; the upstream model matrix asks for 1GiB.
     # Set before the export below so its 90GB generative default never applies.
     VLLM_KV_CACHE_SPACE="${VLLM_KV_CACHE_SPACE:-4}"
+
+    # The derivation below sizes the context from the embedding workload's
+    # isl (512), which would reject longer inputs. Set before it so an explicit
+    # VLLM_MAX_MODEL_LEN still wins.
+    if [[ -n "$EMBEDDING_INPUT_LEN" && -z "${VLLM_MAX_MODEL_LEN:-}" ]]; then
+        VLLM_MAX_MODEL_LEN=$(( EMBEDDING_INPUT_LEN + ${MAX_MODEL_LEN_HEADROOM:-128} ))
+        EMBEDDING_MAX_MODEL_LEN_SOURCE="EMBEDDING_INPUT_LEN + ${MAX_MODEL_LEN_HEADROOM:-128}"
+    fi
 
     # Results land in results/embedding/ rather than results/llm/. Read by the
     # patched bench_config.results_dir in the ansible inventory.
@@ -952,7 +1013,7 @@ workload_images_per_request() {
     ' "$WORKLOADS_FILE"
 }
 
-MAX_MODEL_LEN_SOURCE="explicit VLLM_MAX_MODEL_LEN"
+MAX_MODEL_LEN_SOURCE="${EMBEDDING_MAX_MODEL_LEN_SOURCE:-explicit VLLM_MAX_MODEL_LEN}"
 if [[ -z "${VLLM_MAX_MODEL_LEN:-}" ]]; then
     _derived=0
     _unresolved=()
@@ -1253,6 +1314,8 @@ run_one() {
     elif $IS_EMBEDDING; then
         echo "  scenario   = $EMBEDDING_SCENARIO"
         echo "  prompts    = ${EMBEDDING_NUM_PROMPTS:-<repo default>}"
+        echo "  levels     = ${EMBEDDING_LEVELS:-<role default>}"
+        echo "  input_len  = ${EMBEDDING_INPUT_LEN:-<role default>}"
         echo "  bench_cpus = ${EMBEDDING_BENCH_CPUS:-<unpinned>}"
         echo "  bench_numa = ${EMBEDDING_BENCH_NUMA:-<all nodes>}"
     else
@@ -1358,7 +1421,7 @@ EOF
         -e "test_model=$model_path" \\
         -e "test_name=$test_name" \\
         -e "requested_cores=$CORES_PER_INSTANCE" \\
-        ${EMBEDDING_NUM_PROMPTS:+-e \"num_prompts=$EMBEDDING_NUM_PROMPTS\" }-e "embedding_baseline_max_concurrency=$EMBEDDING_BASELINE_MAX_CONCURRENCY" \\
+        ${EMBEDDING_NUM_PROMPTS:+-e \"num_prompts=$EMBEDDING_NUM_PROMPTS\" }-e "embedding_baseline_max_concurrency=$EMBEDDING_BASELINE_MAX_CONCURRENCY" ${EMBEDDING_CONC_JSON:+-e '{\"concurrency_levels\":[$EMBEDDING_CONC_JSON]}' }${EMBEDDING_INPUT_LEN:+-e \"embedding_random_input_len=$EMBEDDING_INPUT_LEN\" }\\
         -e "vllm_bench_binary=$EMBEDDING_BENCH_BINARY" \\
         ${EMBEDDING_BENCH_CPUS:+-e \"vllm_bench_cpus=$EMBEDDING_BENCH_CPUS\" }${EMBEDDING_BENCH_NUMA:+-e \"vllm_bench_numa_node=$EMBEDDING_BENCH_NUMA\" }\\
         -e '{"health_check":{"timeout":600,"interval":5}}'
@@ -1477,6 +1540,13 @@ EOF
     local embedding_extra_args=()
     if [[ -n "$EMBEDDING_NUM_PROMPTS" ]]; then
         embedding_extra_args+=(-e "num_prompts=$EMBEDDING_NUM_PROMPTS")
+    fi
+    # A list extra-var has to be JSON; key=value would pass it as a string.
+    if [[ -n "$EMBEDDING_CONC_JSON" ]]; then
+        embedding_extra_args+=(-e "{\"concurrency_levels\":[$EMBEDDING_CONC_JSON]}")
+    fi
+    if [[ -n "$EMBEDDING_INPUT_LEN" ]]; then
+        embedding_extra_args+=(-e "embedding_random_input_len=$EMBEDDING_INPUT_LEN")
     fi
     # Mount the same pre-warmed HF cache into the vllm-bench container so the
     # tokenizer loads offline (the bench node has no internet).
@@ -1829,6 +1899,16 @@ else
     for entry in "${MODELS[@]}"; do
         parse_model_entry "$entry"
         kv_model_path=$(resolve_model_path "$MODEL_PATH")
+        # vLLM refuses a --max-model-len above the model's own limit.
+        if $IS_EMBEDDING \
+           && kv_cfg=$(model_config_json "$kv_model_path") \
+           && max_pos=$(json_int "$(json_text_config "$kv_cfg")" max_position_embeddings) \
+           && (( VLLM_MAX_MODEL_LEN > max_pos )); then
+            echo "  [MISS] $MODEL_TAG: --max-model-len $VLLM_MAX_MODEL_LEN > max_position_embeddings $max_pos"
+            echo "         Lower EMBEDDING_INPUT_LEN / VLLM_MAX_MODEL_LEN, or set VLLM_MAX_MODEL_LEN=$max_pos."
+            preflight_ok=false
+            continue
+        fi
         if ! kv_cfg=$(model_config_json "$kv_model_path"); then
             echo "  [INFO] $MODEL_TAG: not in $HF_CACHE_DIR yet -- fit unverified until first download"
         elif ! kv_capacity=$(kv_cache_token_capacity "$kv_cfg"); then
@@ -1907,15 +1987,17 @@ if $IS_EMBEDDING; then
     echo "  --- embedding benchmark ---"
     echo "  [OK]   scenario      : $EMBEDDING_SCENARIO"
     echo "  [OK]   num_prompts   : ${EMBEDDING_NUM_PROMPTS:-<repo default>}"
+    echo "  [OK]   latency levels: ${EMBEDDING_LEVELS:-<role default: 16 32 64 128 196>}"
+    echo "  [OK]   input tokens  : ${EMBEDDING_INPUT_LEN:-<role default: 512>}"
     echo "  [OK]   bench image   : ${VLLM_BENCH_CONTAINER_IMAGE:-<unset>}"
     echo "  [OK]   bench binary  : $EMBEDDING_BENCH_BINARY"
     echo "  [OK]   bench cpuset  : ${EMBEDDING_BENCH_CPUS:-<unpinned>} / mems ${EMBEDDING_BENCH_NUMA:-<all>}"
     echo "  [OK]   results subdir: results/$RESULTS_SUBDIR"
-    # The latency scenario tops out at concurrency 196. Below ~20 waves the run
-    # is dominated by ramp-up and the percentiles are noise.
-    if [[ "$EMBEDDING_SCENARIO" != "baseline" && -n "$EMBEDDING_NUM_PROMPTS" ]] && (( EMBEDDING_NUM_PROMPTS < 20 * 196 )); then
-        echo "  [WARN] num_prompts $EMBEDDING_NUM_PROMPTS is under 20x the max concurrency (196)."
-        echo "         The latency points will be ramp-dominated. Consider EMBEDDING_NUM_PROMPTS>=3920."
+    # Below ~20 waves of the top latency level the run is dominated by ramp-up
+    # and the percentiles are noise.
+    if [[ "$EMBEDDING_SCENARIO" != "baseline" && -n "$EMBEDDING_NUM_PROMPTS" ]] && (( EMBEDDING_NUM_PROMPTS < 20 * EMBEDDING_MAX_CONCURRENCY )); then
+        echo "  [WARN] num_prompts $EMBEDDING_NUM_PROMPTS is under 20x the max concurrency ($EMBEDDING_MAX_CONCURRENCY)."
+        echo "         The latency points will be ramp-dominated. Consider EMBEDDING_NUM_PROMPTS>=$(( 20 * EMBEDDING_MAX_CONCURRENCY ))."
     fi
     if [[ "$EMBEDDING_BENCH_CPUS" == *"$VLLM_START_CORE"* ]]; then
         echo "  [WARN] EMBEDDING_BENCH_CPUS ($EMBEDDING_BENCH_CPUS) may overlap the vLLM cores"

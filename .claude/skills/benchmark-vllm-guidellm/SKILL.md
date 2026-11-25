@@ -493,6 +493,8 @@ CORES_PER_INSTANCE=8 EMBEDDING_SCENARIO=baseline EMBEDDING_NUM_PROMPTS=10000 \
 |----------|---------|---------|
 | `EMBEDDING_SCENARIO` | `all` | `baseline` (rate `inf`, then 25/50/75 % of the measured max), `latency` (concurrency 16/32/64/128/196), or `all` |
 | `EMBEDDING_NUM_PROMPTS` | repo default (250) | requests per point |
+| `EMBEDDING_CONCURRENCIES` | role default (16/32/64/128/196) | latency-scenario levels, e.g. `8` or `8,32,64`; total across instances; needs `EMBEDDING_SCENARIO=latency` |
+| `EMBEDDING_INPUT_LEN` | role default (512) | random input tokens per request; `--max-model-len` follows it (+128) unless `VLLM_MAX_MODEL_LEN` is set |
 | `EMBEDDING_BASELINE_MAX_CONCURRENCY` | `196` | caps the `inf`-rate point so it does not open every connection at once |
 | `EMBEDDING_BENCH_CPUS` | `16-31` | load-generator cpuset |
 | `EMBEDDING_BENCH_NUMA` | unset (all nodes) | load-generator memory nodes |
@@ -502,7 +504,8 @@ CORES_PER_INSTANCE=8 EMBEDDING_SCENARIO=baseline EMBEDDING_NUM_PROMPTS=10000 \
 `vllm bench serve` has no time-based stop: a point lasts `num_prompts / RPS`
 seconds, so the 250 default finishes in about a second against a multi-instance
 stack. Set `EMBEDDING_NUM_PROMPTS` to at least 20x the largest concurrency
-(3920 for the latency scenario); pre-flight warns below that.
+(3920 for the latency scenario, or 20x the top `EMBEDDING_CONCURRENCIES`
+level); pre-flight warns below that.
 
 Nothing asserts that zentorch supports BERT-style encoders. With a stack up,
 confirm the runner loaded before a long sweep; if it fails, retry with
@@ -524,9 +527,10 @@ git -C "$PE" apply --3way "$PWD/patches/audio-model.patch" && git -C "$PE" add -
 
 Whisper ASR through `audio-benchmark.yml` in external mode against the NGINX
 endpoint. Whisper is encoder-decoder, so `-w audio` also sets stack defaults
-(all env-overridable): `--max-model-len 448`, `--trust-remote-code`,
-`VLLM_KV_CACHE_SPACE=4`, and the CPU workaround `VLLM_USE_V2_MODEL_RUNNER=0`.
-The zentorch image ships `vllm[audio]`, so no audio image is built.
+(all env-overridable): `--max-model-len 448`, `--trust-remote-code` and
+`VLLM_KV_CACHE_SPACE=4`. The old V1 workaround (`VLLM_USE_V2_MODEL_RUNNER=0`)
+is no longer set: vLLM 0.34 removed Model Runner V1 and refuses to start with
+it. The zentorch image ships `vllm[audio]`, so no audio image is built.
 
 ```bash
 AUDIO_SCENARIO=quick-test scripts/run_sweep.sh -w audio -N 1 -m "openai/whisper-tiny | whisper-tiny"
@@ -538,7 +542,7 @@ for n in 1 2 4 8; do scripts/run_sweep.sh -w audio -N "$n" -m "openai/whisper-sm
 | `AUDIO_SCENARIO` | `transcription-throughput` | `tests/audio-models/<name>.yaml`: also `transcription-latency`, `transcription-quality` (WER/CER), `audio-duration-scaling`, `constant-rate-stress`, `format-comparison`, `quick-test` |
 | `AUDIO_NUM_FILES` | scenario default | files per stage |
 | `AUDIO_P95_TARGET` | `2.0` | P95 latency target (s) for the playbook's report |
-| `AUDIO_VLLM_ENV` | `export VLLM_USE_V2_MODEL_RUNNER=0 &&` | in-container prefix; `""` drops the workaround |
+| `AUDIO_VLLM_ENV` | empty | in-container prefix; images older than vLLM 0.34 can set `export VLLM_USE_V2_MODEL_RUNNER=0 &&` (0.34 refuses it) |
 
 `transcription-quality` also needs `pip install jiwer datasets soundfile requests`
 on the host. To check the endpoint is live, run
