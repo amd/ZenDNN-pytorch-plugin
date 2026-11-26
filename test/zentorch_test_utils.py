@@ -232,6 +232,16 @@ GROUP_MATMUL_DA8W4_HIDDEN_VALUES = [64, 128]
 GROUP_MATMUL_DA8W4_INTER_VALUES = [64, 128]
 GROUP_MATMUL_DA8W4_GROUP_SIZE_VALUES = [32]
 
+# MXFP4 contraction dims only: two E2M1 codes share a byte and the block is
+# fixed at 32, so every K dim is an even multiple of 32 with >= 2 groups. 288
+# and 2880 are gpt-oss-shaped in not being powers of two.
+GROUP_MATMUL_MXFP4_HIDDEN_VALUES = [128, 288]
+GROUP_MATMUL_MXFP4_INTER_VALUES = [64, 96]
+GROUP_MATMUL_MXFP4_GROUP_SIZE_VALUES = [32]
+WOQ_MXFP4_IN_FEATURES_OPT = [256, 2880]
+WOQ_MXFP4_OUT_FEATURES_OPT = [64, 96]
+WOQ_MXFP4_GROUP_SIZE_OPT = [32]
+
 MM_ADD_1D_M_RANGE = Range(148, 148)
 MM_ADD_1D_K_RANGE = Range(384, 384)
 MM_ADD_1D_N_RANGE = Range(54, 54)

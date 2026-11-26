@@ -19,7 +19,7 @@ When all three are combined, the entire MoE FFN block (gate+up → activation �
 > **Note:**
 > - Only **parallel mode** is supported. Sequential mode (chained matmuls) is not implemented.
 > - Weight tensors follow `nn.Linear` layout `[N, K]` and **must be contiguous**. For packed-s4 weights the requirement is load-bearing in either container, since the packed metadata takes `ldb`(`K`) from the activation's contraction dim rather than `stride(0)`.
-> - Weights may be `bf16`/`f32`, full-width `int8` (dynamic-A8W8, per-channel scale), or **packed `s4` (DA8W4)** with per-group scales, in either of two byte-identical containers: `int32 [N, K/8]` (8 nibbles per int32) or `int8 [N, K/2]` (2 nibbles per byte). The DA8W8 and DA8W4 paths share the dynamic per-token activation-quant wiring; see [§6.4](#64-dynamic-quantization--da8w8-and-da8w4).
+> - Weights may be `bf16`/`f32`, full-width `int8` (dynamic-A8W8, per-channel scale), or **packed `s4` (DA8W4)** with per-group scales, in either of two byte-identical containers: `int32 [N, K/8]` (8 nibbles per int32) or `int8 [N, K/2]` (2 nibbles per byte), or **MXFP4** E2M1 codes (`uint8 [N, K/2]`) with the checkpoint's `float8_e8m0fnu` block scales. All three quantized paths share the dynamic per-token activation-quant wiring; see [§6.4](#64-dynamic-quantization--da8w8-da8w4-and-mxfp4).
 > - `int8` therefore serves both quantized regimes and is disambiguated by its last dim against the unpacked `K`: full width is DA8W8, half width is packed s4.
 > - List lengths: `inputs` / `w13_bias` / `w2_bias` / `src_scales` (when used) are the **active** count E_a. `w13_weights` / `w2_weights` are sized **E** (active prefix + inactive prepack tail). `gemm_outputs`, when non-empty, matches `len(inputs)`, not `len(w13_weights)`.
 
@@ -85,7 +85,7 @@ torch.ops.zentorch.zentorch_group_matmul.out(
 
 > **DA8W4 detection.** The regime is inferred from `w13_weights[0]` by the shared classifier `check_weight_and_infer_is_da8w4` (`DynamicQLinear.hpp`), with no extra schema arg: it divides the unpacked `K` (`inputs[0].size(1)`) by the weight's last dim and reads the pack factor — `1` → DA8W8 (full-width int8), `2` → DA8W4 int8 container, `8` → DA8W4 int32 container. Any other ratio, or a pack factor paired with the wrong dtype, is rejected; a floating-point weight is classified as unquantized and its `K` checked separately.
 >
-> `w2_weights` inherit the regime rather than re-deriving it: they are packed s4 exactly when `w13` is and their dtype matches. Their own packed density is **not** checked, because the down-projection input dim (`N/2` with gated act, `N` without) need not be a multiple of the pack factor even for a validly packed weight. `ldb_down` still comes from that dim, so a packed `w2` must be contiguous. See [§6.4](#64-dynamic-quantization--da8w8-and-da8w4).
+> `w2_weights` inherit the regime rather than re-deriving it: they are packed s4 exactly when `w13` is and their dtype matches. Their own packed density is **not** checked, because the down-projection input dim (`N/2` with gated act, `N` without) need not be a multiple of the pack factor even for a validly packed weight. `ldb_down` still comes from that dim, so a packed `w2` must be contiguous. See [§6.4](#64-dynamic-quantization--da8w8-da8w4-and-mxfp4).
 
 > **Note:** There is no `w2_outputs` schema arg. bf16/fp fused w2 reuses the input buffers (`gemm_outputs=[]`, matched src/dst precision). Int8 fused w2 cannot src-reuse (W2 dest is bf16); pass caller bf16 `gemm_outputs` as `fused.dst_down`. Unique-token fused-MoE reuses the grouping bf16 buffers for that. `ZENTORCH_MOE_PREQUANT=0` keeps one fused call but groups bf16 tokens (ZenDNN quantizes duplicated rows). `ZENTORCH_TWO_PASS=1` splits W13 and W2 in the fused-MoE consumer instead (no unique-token quant).
 
@@ -95,20 +95,21 @@ torch.ops.zentorch.zentorch_group_matmul.out(
 |-----------|-----------|
 | Execution mode | Parallel only (`len(inputs) > 1`) |
 | Input dtype | `torch.bfloat16`, `torch.float32`, `torch.float16`, or `torch.int8` (fp16 requires AVX-512 FP16 hardware support). Int8 inputs require filled `src_scales` and DA8W8/DA8W4 weights |
-| Weight dtype | Must match input dtype, `torch.int8` at full `K` (dynamic A8W8), or packed s4 (`torch.int32` at `K/8`, `torch.int8` at `K/2`) |
+| Weight dtype | Must match input dtype, `torch.int8` at full `K` (dynamic A8W8), packed s4 (`torch.int32` at `K/8`, `torch.int8` at `K/2`), or MXFP4 E2M1 codes (`torch.uint8` at `K/2`) |
 | Dynamic A8W8 | When `w13_weights[i]` is full-width int8, `w13_scales[i]` is required and activations must be **bf16 or int8**. bf16: kernel quantizes at runtime (`dynamic_quant=true`). int8: caller supplies `src_scales` (`dynamic_quant=false`). `dtypes.compute=s8`, per-channel `{1, N}` weight scale |
-| Dynamic A8W4 | When `w13_weights[i]` is packed s4 (`int32` at `K/8` or `int8` at `K/2`), `w13_scales[i]` is required (per-group `{G, N}`), and activations must be **bf16 or int8** (the ZenDNN DA8W4 kernel rejects `float32` and `float16`). The wrapper sets `dtypes.wei=s4`, `dtypes.compute=s8`; `dynamic_quant` follows the same bf16-vs-int8 rule as DA8W8. Logical `K` is the input's last dim (`ldb = K`, in nibble units, identical for both containers). See [§6.4](#64-dynamic-quantization--da8w8-and-da8w4) |
-| Weight regime consistency | All `w13_weights` must share one dtype (the op infers the fp/DA8W8/DA8W4 regime from `w13_weights[0]`); all `w2_weights` must share one dtype, which must equal the `w13` dtype — so an int32-packed `w13` cannot pair with an int8-packed `w2`, and vice versa |
+| Dynamic A8W4 | When `w13_weights[i]` is packed s4 (`int32` at `K/8` or `int8` at `K/2`), `w13_scales[i]` is required (per-group `{G, N}`), and activations must be **bf16 or int8** (the ZenDNN DA8W4 kernel rejects `float32` and `float16`). The wrapper sets `dtypes.wei=s4`, `dtypes.compute=s8`; `dynamic_quant` follows the same bf16-vs-int8 rule as DA8W8. Logical `K` is the input's last dim (`ldb = K`, in nibble units, identical for both containers). See [§6.4](#64-dynamic-quantization--da8w8-da8w4-and-mxfp4) |
+| MXFP4 (E2M1) | When `w13_weights[i]` is `torch.uint8` at `K/2`, it is read as MXFP4: `w13_scales[i]` is required as the checkpoint's `float8_e8m0fnu` block scales (per-group `{G, N}`, `G = K/32`) and activations must be **bf16** — int8 and fp inputs are rejected. The wrapper sets `dtypes.wei=f4_e2m1`, `dtypes.compute=s8`, `dynamic_quant=true`, and an **f32** source scale (E8M0 is not a source-scale type). Only ZenDNN's MXFP4 custom kernel serves this regime, so anything it cannot read fails the call rather than falling back. See [§6.4](#64-dynamic-quantization--da8w8-da8w4-and-mxfp4) |
+| Weight regime consistency | All `w13_weights` must share one dtype (the op infers the fp/DA8W8/DA8W4/MXFP4 regime from `w13_weights[0]`); all `w2_weights` must share one dtype, which must equal the `w13` dtype — so an int32-packed `w13` cannot pair with an int8-packed `w2`, and vice versa |
 | Contiguity | All `w13` and `w2` weights must be **contiguous**. For packed s4 (either container) this is load-bearing: `ldb`/`ldb_down` derive from the activation's contraction dim, not `stride(0)` |
 | Dtype consistency (fp) | For fp32/bf16/fp16 weights: inputs, w13_weights, w13_bias must share dtype per expert |
-| Weight shape | `[N, K]` (nn.Linear layout); DA8W4 packed weights are `[N, K/8]` int32 or `[N, K/2]` int8, with logical `K = size(1) * pack_factor` |
+| Weight shape | `[N, K]` (nn.Linear layout); DA8W4 packed weights are `[N, K/8]` int32 or `[N, K/2]` int8 and MXFP4 weights are `[N, K/2]` uint8, with logical `K = size(1) * pack_factor` |
 | gemm_outputs | Either empty `[]` or `len(gemm_outputs) == len(inputs)` (active experts; not `len(w13_weights)`) |
 | Gated activation | Requires `N` to be even (`N = 2 * D`) |
 | MoE params | When `topk_weights` is provided, `row_ptrs` and `moe_output` must also be provided |
 | Fused w2 params | `w2_weights` and `w2_bias` must both be provided or both be `[]`. Int8 inputs with fused w2 require non-empty caller `gemm_outputs` (bf16 W2 dests / `dst_down`); s8 src buffers cannot be reused |
 | w2 inner dim | For fp and DA8W8: `w2_weights[i].size(1)` must equal `N/2` (with gated act) or `N` (without). For DA8W4 this is **not** checked — the logical inner dim is taken from `w13` and `w2`'s packed last dim is left alone |
 | w2 list lengths | Must equal `len(w13_weights)` (one per expert) |
-| w2 dtype | `w2_weights[i]` must match input dtype, be full-width int8 (with `w2_scales`), or be packed s4 in `w13`'s container (with per-group `w2_scales`). `w2_bias[i]` must match input dtype |
+| w2 dtype | `w2_weights[i]` must match input dtype, be full-width int8 (with `w2_scales`), be packed s4 in `w13`'s container (with per-group `w2_scales`), or be MXFP4 uint8 when `w13` is (with `float8_e8m0fnu` `w2_scales`). `w2_bias[i]` must match input dtype |
 | Buffer reuse (K==K_out) | bf16/fp fused w2 src-reuse: `K_out` must equal `K` so W2 can write back into the input buffers. Int8 fused w2 uses caller `gemm_outputs` sized `[M_e, K_out]` instead |
 | `src_scales` | Empty `[]` for bf16/fp inputs. One defined `[M_i, 1]` f32/bf16 tensor per active expert when inputs are int8 |
 
@@ -185,23 +186,27 @@ Hardcoded defaults for Op1:
 | `beta` | `0.0` |
 | `is_weights_const` | `true` |
 
-### 6.4 Dynamic quantization — DA8W8 and DA8W4
+### 6.4 Dynamic quantization — DA8W8, DA8W4 and MXFP4
 
-Two weight types drive the quantized path, where activations are consumed as `s8` (`dtypes.compute = s8`). They are detected from the Op1 weight and share most of the wiring; the differences are summarized below.
+Three weight types drive the quantized path, where activations are consumed as `s8` (`dtypes.compute = s8`). They are detected from the Op1 weight and share most of the wiring; the differences are summarized below.
 
 **Source quantization** has two modes:
 
 - **bf16/fp inputs** (`dynamic_quant = true`): the kernel quantizes each token at runtime. The wrapper allocates `src_scale.dims = {M, 1}` and ZenDNN fills the scales.
 - **int8 inputs** (`dynamic_quant = false`): the caller already quantized (fused-MoE unique-token `dynamic_per_token_quant_bf16_s8_native` on **DA8W8** only) and must pass filled `src_scales` as one `[M_e, 1]` tensor per active expert. Fused w2 is allowed when the caller passes bf16 `gemm_outputs` as `fused.dst_down`. DA8W4 fused-MoE always groups bf16 (`dynamic_quant=true`); fused_moe `op1_internal` rejects `src=s8` + `wei=s4` + `dst=bf16`. `ZENTORCH_MOE_PREQUANT=0` groups bf16 on DA8W8 too. `ZENTORCH_TWO_PASS=1` splits W13 and W2 and does not unique-token quantize.
 
-| Aspect | Dynamic-A8W8 (`s8` weight) | Dynamic-A8W4 (packed `s4` weight) |
-|--------|----------------------------|-----------------------------------|
-| Detection | pack factor `unpacked_K / size(1) == 1` with `kChar` | pack factor `2` with `kChar` (int8 container) or `8` with `kInt` (int32 container) |
-| `dtypes.wei` | `s8` (from tensor dtype) | `s4` — set **explicitly** (`get_zendnnl_dtype` would return `s32` / `s8` for the packed buffer) |
-| Weight buffer | `[N, K]` int8, `ldb = stride(0)` | `[N, K/8]` int32 or `[N, K/2]` int8 — the same nibble stream either way; logical `K` = input's last dim, `ldb = K` (the unpacked K nibble-stream leading dim), `transB = true`, contiguous required |
-| Weight scale | `[N]` → normalized to per-channel `{1, N}` | per-group `{G, N}` — **passed through unchanged** (the ZenDNN's sym-quant kernel derives the source group size from the `G` scale rows) |
-| Source scale | `{M, 1}` per-token — caller-filled when src is int8, else wrapper-allocated | `{M, 1}` per-token; ZenDNN's DA8W4 path broadcasts it across the `G` weight-scale groups internally |
-| Kernel / algo | LowOHA default | LowOHA default |
+| Aspect | Dynamic-A8W8 (`s8` weight) | Dynamic-A8W4 (packed `s4` weight) | MXFP4 (`f4_e2m1` weight) |
+|--------|----------------------------|-----------------------------------|--------------------------|
+| Detection | pack factor `unpacked_K / size(1) == 1` with `kChar` | pack factor `2` with `kChar` (int8 container) or `8` with `kInt` (int32 container) | `kByte` (uint8) — no other regime uses it, so the dtype alone decides |
+| `dtypes.wei` | `s8` (from tensor dtype) | `s4` — set **explicitly** (`get_zendnnl_dtype` would return `s32` / `s8` for the packed buffer) | `f4_e2m1` — set explicitly, on the same branch as `s4` |
+| Weight buffer | `[N, K]` int8, `ldb = stride(0)` | `[N, K/8]` int32 or `[N, K/2]` int8 — the same nibble stream either way; logical `K` = input's last dim, `ldb = K` (the unpacked K nibble-stream leading dim), `transB = true`, contiguous required | `[N, K/2]` uint8, two E2M1 codes per byte as the checkpoint stores them; logical `K` and `ldb` as for `s4` |
+| Weight scale | `[N]` → normalized to per-channel `{1, N}` | per-group `{G, N}` — **passed through unchanged** (the ZenDNN's sym-quant kernel derives the source group size from the `G` scale rows) | per-group `{G, N}` `float8_e8m0fnu` with `G = K/32`, passed through unchanged; ZenDNN copies the bytes into the weight pack rather than reading them per call |
+| Source scale | `{M, 1}` per-token — caller-filled when src is int8, else wrapper-allocated | `{M, 1}` per-token; ZenDNN's DA8W4 path broadcasts it across the `G` weight-scale groups internally | `{M, 1}` per-token, always wrapper-allocated and always **f32**: E8M0 is not a source-scale type, so this is the one place the source scale does not follow the weight scale's dtype |
+| Kernel / algo | LowOHA default | LowOHA default | MXFP4 custom kernel only — a format it cannot read is a failed call, never a fallback |
+
+**MXFP4 and the prepack tail.** Because the scales travel inside the pack, packing an expert needs that expert's scales — including the inactive ones the warm pre-packs. The scale lists may therefore run past the active count up to `len(w13_weights)`, and for E2M1 the wrapper fills a scale descriptor for those tail experts too. Passing only the active scales is still valid: ZenDNN warms what it can and packs the rest lazily on first use. A list shorter than the active count is refused.
+
+The warm is an optimisation, so it does not show up in op output — a lazily packed expert computes the same result. It is visible only in ZenDNN's `[GRP_MATMUL.PREPACK]` line under `ZENDNNL_API_LOG_LEVEL=3`: after a warm at `active=2 total=6`, a later all-active call reports `ck=[hits=6 misses=0]`, whereas lazy packing would miss there.
 
 Because the compute-side sizing is all in nibble units, the container affects nothing past detection: `K`, `ldb`, `dtypes.wei`, and the scales are identical for an int32-packed and an int8-packed weight built from the same quantized values. The int8 container only relaxes the shape requirement, needing `K % 2 == 0` instead of `K % 8 == 0`.
 
@@ -211,9 +216,9 @@ The int4 weight layout and per-group scales handed in here are identical to the 
 
 ### 6.5 Prepack extras and `ZENTORCH_ENABLE_CHECKS`
 
-**Prepack extras.** `params[0].active_matmul = len(inputs)` and `params[0].total_matmul = len(w13_weights)`. ZenDNN computes GEMMs for the leading E_a slots and warms the weight cache for all E advertised experts. Fused-MoE always passes this layout; a caller that passes `len(weights) == len(inputs)` has no tail (functionally the legacy all-active path).
+**Prepack extras.** `params[0].active_matmul = len(inputs)` and `params[0].total_matmul = len(w13_weights)`. ZenDNN computes GEMMs for the leading E_a slots and warms the weight cache for all E advertised experts. Fused-MoE always passes this layout; a caller that passes `len(weights) == len(inputs)` has no tail (functionally the legacy all-active path). Scale lists are active-only for every regime except MXFP4, whose packs embed the scales — see [§6.4](#64-dynamic-quantization--da8w8-da8w4-and-mxfp4).
 
-**`ZENTORCH_ENABLE_CHECKS`** (EnvReader default **0**): gates only `validate_weight_scales` and `validate_da8w4_weight_scale` (w13 and w2). Shape, dtype, contiguity, list-length, int8-`src_scales`, fused-w2 `gemm_outputs`, activation-string, and `group_matmul_direct` status checks always run. `test_int8_missing_scales` therefore requires `ZENTORCH_ENABLE_CHECKS=1` in the process environment (`@unittest.skipUnless`). Meta: `_meta_registrations.py` registers `zentorch_group_matmul.out` with a `src_scales` argument and `make_fallback`.
+**`ZENTORCH_ENABLE_CHECKS`** (EnvReader default **0**): gates only `validate_weight_scales` and `validate_group_weight_scale` (w13 and w2). Shape, dtype, contiguity, list-length, int8-`src_scales`, fused-w2 `gemm_outputs`, activation-string, and `group_matmul_direct` status checks always run. `test_int8_missing_scales` therefore requires `ZENTORCH_ENABLE_CHECKS=1` in the process environment (`@unittest.skipUnless`). Meta: `_meta_registrations.py` registers `zentorch_group_matmul.out` with a `src_scales` argument and `make_fallback`.
 
 ## 7. Test Plan
 
@@ -304,6 +309,22 @@ is covered end-to-end through the DA8W4 regime of the fused-MoE op in
 |------|----------|--------|
 | `test_fused_moe_da8w4_accuracy` | silu + fused w2 + MoE reduce (optional bias) | Op1 and Op2 DA8W4 branches: bf16 activations × packed s4 with per-group scales |
 | `test_fused_moe_da8w4_requires_bf16` | — | DA8W4 rejects non-bf16 activations |
+
+#### MXFP4 coverage
+
+MXFP4 has its own file, `test/unittests/op_tests/test_e2m1_weights.py`, covering
+both this op and `zentorch_fused_moe` against a reference dequantized from a
+literal E2M1 table rather than from the library.
+
+| Test | Covers |
+|------|--------|
+| `test_mxfp4_decode_and_prompt` | Op1 at decode (1-4 rows) and prompt (32-96 rows) shapes against the dequantized reference |
+| `test_inactive_prepack_tail` | `len(weights) > len(inputs)` with and without the tail's scales — each variant warms cold and then activates all four experts, and the outputs match either way |
+| `test_fused_moe_matches_reference`, `test_fused_moe_with_idle_experts` | the `[E, ...]` fused-MoE path with every expert routed, and with routing that leaves four of six idle so the tail carries scale slices |
+| `test_w2_dtype_must_be_e2m1`, `test_requires_bf16_input`, `test_k_must_match_two_codes_per_byte` | the regime's always-on refusals |
+| `test_missing_scale_fails`, `test_short_w2_scale_list_fails` | the widened scale-list bound still refuses a list short of the active count |
+| `test_scale_dtype_and_shape_are_checked` | `validate_weight_scales` and `validate_group_weight_scale` on E2M1 (requires `ZENTORCH_ENABLE_CHECKS=1`) |
+| group size other than 32 | refused by the custom kernel, which is what a format it cannot read looks like to the caller |
 
 
 ### 7.3 Known limitations

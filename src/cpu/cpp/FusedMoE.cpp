@@ -4,6 +4,7 @@
  ******************************************************************************/
 
 #include "FusedMoE.hpp"
+#include "DynamicQLinear.hpp"
 #include "EnvReader.hpp"
 #include "GroupMatmul.hpp"
 #include "Memory.hpp"
@@ -767,7 +768,7 @@ zendnnl::interface::status_t run_zendnn_routed_moe(
 //
 // `output` is mutated in place (Tensor(a!)). Returns ().
 //
-// This single op serves three weight regimes, dispatched by weight dtype
+// This single op serves four weight regimes, dispatched by weight dtype
 // inside `zentorch_group_matmul_out_impl` (see GroupMatmul.cpp):
 //   * bf16 / f32 weights            — plain grouped GEMM (no scales).
 //   * DA8W8 weights + scales        — unique-token s8 activation quant, then
@@ -779,22 +780,28 @@ zendnnl::interface::status_t run_zendnn_routed_moe(
 //     `[E, N, K/8]` int32 or `[E, N, K/2]` int8 (full-width int8 is
 //     DA8W8, not DA8W4).
 //     See docs/zentorch_fused_moe.md §"DA8W4 weights".
+//   * E2M1 weights (MXFP4) + E8M0 per-group scales — the packed-s4 path with
+//     `f4_e2m1` declared instead of `s4`. ZenDNN packs these scales with the
+//     codes, so the prepack warm takes the inactive tail's scales too.
 //
 // ----------------------------- Input contract ------------------------------
 // Shape/dtype/bias validation is performed once by the producing Python layer.
 // The C++ op trusts its inputs and assumes:
 //
 //   input          : 2D [T, H], contiguous. f32, bf16, or fp16 (bf16 ONLY
-//                    for the quantized regimes: DA8W8 and DA8W4).
+//                    for the quantized regimes: DA8W8, DA8W4 and MXFP4).
 //   output         : 2D [T, H], same dtype as input, UNINITIALIZED
 //                    (Phase 5's reduce writes every element)
 //   w13            : 3D [E, 2*I, H] (input dtype or int8) or, for DA8W4,
-//                    [E, 2*I, H/8] int32 / [E, 2*I, H/2] int8
+//                    [E, 2*I, H/8] int32 / [E, 2*I, H/2] int8, or, for
+//                    MXFP4, [E, 2*I, H/2] uint8
 //   w2             : 3D [E, H, I]   (input dtype or int8) or, for DA8W4,
-//                    [E, H, I/8]   int32 / [E, H, I/2]   int8
+//                    [E, H, I/8]   int32 / [E, H, I/2]   int8, or, for
+//                    MXFP4, [E, H, I/2] uint8
 //   w13_bias       : None or [E, 2*I] (same dtype as input)
 //   w2_bias        : None or [E, H]   (same dtype as input)
-//   w13_scales     : None (float), per-channel (DA8W8), or per-group (DA8W4)
+//   w13_scales     : None (float), per-channel (DA8W8), or per-group (DA8W4,
+//                    and MXFP4 as [E, H/32, 2*I] float8_e8m0fnu)
 //   w2_scales      : as w13_scales for the down projection
 //   topk_weights   : 2D [T, K], f32, contiguous
 //   topk_id        : 2D [T, K], int32, contiguous, values in [0, E)
@@ -927,15 +934,22 @@ void zentorch_fused_moe(torch::stable::Tensor &output,
   // for the inactive set.
   std::vector<torch::stable::Tensor> w13_slices(E);
   std::vector<std::optional<torch::stable::Tensor>> w2_weight_slices(E);
-  std::vector<std::optional<torch::stable::Tensor>> w13_bias_slices(E_a);
-  std::vector<std::optional<torch::stable::Tensor>> w2_bias_slices(E_a);
-  std::vector<std::optional<torch::stable::Tensor>> w13_scale_slices(E_a);
-  std::vector<std::optional<torch::stable::Tensor>> w2_scale_slices(E_a);
-
   const bool has_w13_bias = w13_bias.has_value() && w13_bias->defined();
   const bool has_w2_bias = w2_bias.has_value() && w2_bias->defined();
   const bool has_w13_scales = w13_scales.has_value() && w13_scales->defined();
   const bool has_w2_scales = w2_scales.has_value() && w2_scales->defined();
+  // An MXFP4 expert is packed from its weight and its scales together, so a
+  // tail expert whose scales are not passed cannot be warmed and pays for the
+  // pack on the first call that routes to it.
+  const bool e2m1_scale_tail = is_e2m1_weight(w13) && has_w13_scales;
+  const int64_t n_scale_slices = e2m1_scale_tail ? E : E_a;
+
+  std::vector<std::optional<torch::stable::Tensor>> w13_bias_slices(E_a);
+  std::vector<std::optional<torch::stable::Tensor>> w2_bias_slices(E_a);
+  std::vector<std::optional<torch::stable::Tensor>> w13_scale_slices(
+      n_scale_slices);
+  std::vector<std::optional<torch::stable::Tensor>> w2_scale_slices(
+      n_scale_slices);
 
   // Per-tensor caches of dim-0 expert views. Each cache is keyed by storage
   // address, so the 48 MoE layers in models like Qwen3-30B-A3B each get
@@ -992,6 +1006,12 @@ void zentorch_fused_moe(torch::stable::Tensor &output,
     }
     w13_slices[fill_idx] = w13_all_slices[e];
     w2_weight_slices[fill_idx] = w2_all_slices[e];
+    if (e2m1_scale_tail) {
+      w13_scale_slices[fill_idx] = (*w13_scales_all_slices)[e];
+      if (has_w2_scales) {
+        w2_scale_slices[fill_idx] = (*w2_scales_all_slices)[e];
+      }
+    }
     ++fill_idx;
   }
 

@@ -10,6 +10,8 @@
 #include "Memory.hpp"
 #include "Utils.hpp"
 
+#include <algorithm>
+
 #include <torch/csrc/inductor/aoti_torch/c/shim.h>
 #include <torch/csrc/stable/library.h>
 #include <torch/csrc/stable/ops.h>
@@ -32,16 +34,27 @@ static bool has_tensor(const std::optional<torch::stable::Tensor> &opt) {
   return opt.has_value() && opt->defined();
 }
 
-// Contiguous [rows, 1] tensor with `like`'s dtype and device. Calls the C shim
-// directly: torch::stable::new_empty is a boxed dispatcher call, and on CPU
-// aoti_torch_empty_strided goes straight to the CPU allocator.
+// Point a ZenDNN scale descriptor at `ws`, widening a 1D scale to {1, N}.
+template <typename ScaleDesc>
+static void set_scale_desc(ScaleDesc &q, const torch::stable::Tensor &ws) {
+  q.buff = ws.data_ptr();
+  q.dt = get_zendnnl_dtype(ws);
+  auto dims = ws.sizes().vec();
+  if (dims.size() == 1) {
+    dims = {1, dims[0]};
+  }
+  q.dims.assign(dims.begin(), dims.end());
+}
+
+// Contiguous [rows, 1] tensor of shim dtype `dtype` on `like`'s device. Calls
+// the C shim directly: torch::stable::new_empty is a boxed dispatcher call, and
+// on CPU aoti_torch_empty_strided goes straight to the CPU allocator.
 static torch::stable::Tensor
-empty_column_like(const torch::stable::Tensor &like, int64_t rows) {
+empty_column_like(const torch::stable::Tensor &like, int64_t rows,
+                  int32_t dtype) {
   const int64_t sizes[2] = {rows, 1};
   const int64_t strides[2] = {1, 1};
-  int32_t dtype = 0;
   int32_t device_type = 0;
-  TORCH_ERROR_CODE_CHECK(aoti_torch_get_dtype(like.get(), &dtype));
   TORCH_ERROR_CODE_CHECK(aoti_torch_get_device_type(like.get(), &device_type));
   AtenTensorHandle handle = nullptr;
   TORCH_ERROR_CODE_CHECK(aoti_torch_empty_strided(
@@ -69,51 +82,72 @@ static bool checks_enabled() {
       EnvReader::getEnvVariableAsInt("ZENTORCH_ENABLE_CHECKS"));
 }
 // Shared validation for per-expert quantization scale lists.
-// Checks list size, per-element presence, dtype (f32/bf16), and dim
-// (1D/2D).
+// Checks list size, per-element presence, dtype (f32/bf16, or float8_e8m0fnu
+// for E2M1), and dim (1D/2D). E2M1 lists may also carry the inactive tail, up
+// to `max_ops`.
 static void validate_weight_scales(
     const std::vector<std::optional<torch::stable::Tensor>> &scales,
-    int num_ops, const char *param_name) {
+    int num_ops, const char *param_name, int max_ops = 0, bool e2m1 = false) {
   if (!checks_enabled())
     return;
-  ZENTORCH_CHECK(scales.size() == static_cast<size_t>(num_ops),
+  max_ops = std::max(max_ops, num_ops);
+  ZENTORCH_CHECK(scales.size() >= static_cast<size_t>(num_ops) &&
+                     scales.size() <= static_cast<size_t>(max_ops),
                  "zentorch_group_matmul: ", param_name, ".size() (",
-                 scales.size(), ") must equal num_ops (", num_ops,
-                 ") when weights are int8");
-  for (int op_idx = 0; op_idx < num_ops; ++op_idx) {
+                 scales.size(), ") must be between num_ops (", num_ops,
+                 ") and ", max_ops, " for quantized weights");
+  for (int op_idx = 0; op_idx < static_cast<int>(scales.size()); ++op_idx) {
+    if (op_idx >= num_ops && !has_tensor(scales[op_idx]))
+      continue;
     ZENTORCH_CHECK(has_tensor(scales[op_idx]),
                    "zentorch_group_matmul: ", param_name, "[", op_idx,
-                   "] is required when weight is int8");
+                   "] is required for a quantized weight");
     const auto &ws = *scales[op_idx];
-    ZENTORCH_CHECK(ws.scalar_type() == c10::kFloat ||
-                       ws.scalar_type() == c10::kBFloat16,
-                   "zentorch_group_matmul: ", param_name, "[", op_idx,
-                   "] must be float32 or bfloat16, got ", ws.scalar_type());
+    if (e2m1) {
+      ZENTORCH_CHECK(ws.scalar_type() == c10::ScalarType::Float8_e8m0fnu,
+                     "zentorch_group_matmul: E2M1 ", param_name, "[", op_idx,
+                     "] must be float8_e8m0fnu, got ", ws.scalar_type());
+    } else {
+      ZENTORCH_CHECK(ws.scalar_type() == c10::kFloat ||
+                         ws.scalar_type() == c10::kBFloat16,
+                     "zentorch_group_matmul: ", param_name, "[", op_idx,
+                     "] must be float32 or bfloat16, got ", ws.scalar_type());
+    }
     ZENTORCH_CHECK(ws.dim() == 1 || ws.dim() == 2,
                    "zentorch_group_matmul: ", param_name, "[", op_idx,
                    "] must be 1D or 2D, got ", ws.dim(), "D");
   }
 }
 
-// DA8W4 needs true per-group scales: 2D [G, N] with G > 1 (G == 1 is the
-// per-channel case) and G dividing the unpacked contraction dim K.
-static void validate_da8w4_weight_scale(const torch::stable::Tensor &ws,
+// Which entries the per-group checks cover: the active ones are required, an
+// E2M1 prepack tail only where the caller supplied it.
+static bool
+scale_is_given(const std::vector<std::optional<torch::stable::Tensor>> &scales,
+               int op_idx, int num_active) {
+  return op_idx < num_active || (static_cast<size_t>(op_idx) < scales.size() &&
+                                 has_tensor(scales[op_idx]));
+}
+
+// DA8W4 and E2M1 need true per-group scales: 2D [G, N] with G > 1 (G == 1 is
+// the per-channel case) and G dividing the unpacked contraction dim K.
+static void validate_group_weight_scale(const torch::stable::Tensor &ws,
                                         int64_t N, int64_t unpacked_K,
-                                        int op_idx, const char *param_name) {
+                                        int op_idx, const char *param_name,
+                                        const char *regime) {
   if (!checks_enabled())
     return;
-  ZENTORCH_CHECK(ws.dim() == 2, "zentorch_group_matmul: DA8W4 ", param_name,
-                 "[", op_idx, "] must be 2D per-group [G, N], got ", ws.dim(),
-                 "D");
+  ZENTORCH_CHECK(ws.dim() == 2, "zentorch_group_matmul: ", regime, " ",
+                 param_name, "[", op_idx, "] must be 2D per-group [G, N], got ",
+                 ws.dim(), "D");
   const int64_t G = ws.size(0);
-  ZENTORCH_CHECK(G > 1, "zentorch_group_matmul: DA8W4 ", param_name, "[",
+  ZENTORCH_CHECK(G > 1, "zentorch_group_matmul: ", regime, " ", param_name, "[",
                  op_idx,
                  "] must have more than one quantization group (got G=", G,
                  "); per-channel (single-group) scales are not supported");
-  ZENTORCH_CHECK(ws.size(1) == N, "zentorch_group_matmul: DA8W4 ", param_name,
-                 "[", op_idx, "] N (", ws.size(1),
+  ZENTORCH_CHECK(ws.size(1) == N, "zentorch_group_matmul: ", regime, " ",
+                 param_name, "[", op_idx, "] N (", ws.size(1),
                  ") must match the weight rows N (", N, ")");
-  ZENTORCH_CHECK(unpacked_K % G == 0, "zentorch_group_matmul: DA8W4 ",
+  ZENTORCH_CHECK(unpacked_K % G == 0, "zentorch_group_matmul: ", regime, " ",
                  param_name, "[", op_idx, "] group count G (", G,
                  ") must divide the contraction dim K (", unpacked_K, ")");
 }
@@ -157,6 +191,12 @@ static void validate_dtypes_and_shapes(
                  "float16, or int8, got ",
                  ref_dtype);
 
+  const bool e2m1_regime = is_e2m1_weight(w13_weights[0]);
+  ZENTORCH_CHECK(!e2m1_regime || ref_dtype == c10::kBFloat16,
+                 "zentorch_group_matmul: E2M1 weights need bfloat16 inputs, "
+                 "got ",
+                 ref_dtype);
+
   // Validate every weight (active + inactive prepack tail).
   for (int op_idx = 0; op_idx < num_total; ++op_idx) {
     const auto &w13_weight = w13_weights[op_idx];
@@ -164,13 +204,14 @@ static void validate_dtypes_and_shapes(
                    op_idx, "] must be 2D, got ", w13_weight.dim(), "D");
     const bool w13_s4_packed =
         check_weight_and_infer_is_da8w4(inputs[0], w13_weight);
-    ZENTORCH_CHECK(w13_weight.scalar_type() == ref_dtype ||
-                       w13_weight.scalar_type() == c10::kChar || w13_s4_packed,
-                   "zentorch_group_matmul: weight[", op_idx, "] dtype (",
-                   w13_weight.scalar_type(), ") must match input[0] dtype (",
-                   ref_dtype,
-                   "), be int8, or be packed s4 (DA8W4: int32 [N,K/8] or int8 "
-                   "[N,K/2])");
+    ZENTORCH_CHECK(
+        w13_weight.scalar_type() == ref_dtype ||
+            w13_weight.scalar_type() == c10::kChar || w13_s4_packed ||
+            e2m1_regime,
+        "zentorch_group_matmul: weight[", op_idx, "] dtype (",
+        w13_weight.scalar_type(), ") must match input[0] dtype (", ref_dtype,
+        "), be int8, be packed s4 (DA8W4: int32 [N,K/8] or int8 "
+        "[N,K/2]), or be E2M1 (uint8 codes + float8_e8m0fnu scales)");
     ZENTORCH_CHECK(w13_weight.scalar_type() == w13_ref_dtype,
                    "zentorch_group_matmul: weight[", op_idx, "] dtype (",
                    w13_weight.scalar_type(), ") must match weight[0] dtype (",
@@ -179,12 +220,14 @@ static void validate_dtypes_and_shapes(
                    "op infers fp/DA8W8/DA8W4 from weight[0]");
     ZENTORCH_CHECK(w13_weight.is_contiguous(), "zentorch_group_matmul: weight[",
                    op_idx, "] must be contiguous");
-    // A packed s4 weight carries K/2 or K/8 columns, so it is exempt from the
-    // K match; its ldb comes from the activation's contraction dim instead.
+    // A packed s4 weight carries K/2 or K/8 columns, checked when its regime
+    // is inferred; ldb comes from the activation's contraction dim instead.
+    // E2M1 packs two codes per byte.
     if (!w13_s4_packed) {
-      ZENTORCH_CHECK(
-          w13_weight.size(1) == K_ref, "zentorch_group_matmul: weight[", op_idx,
-          "] K (", w13_weight.size(1), ") must match input[0] K (", K_ref, ")");
+      const int64_t w13_K =
+          e2m1_regime ? 2 * w13_weight.size(1) : w13_weight.size(1);
+      ZENTORCH_CHECK(w13_K == K_ref, "zentorch_group_matmul: weight[", op_idx,
+                     "] K (", w13_K, ") must match input[0] K (", K_ref, ")");
     }
   }
 
@@ -195,18 +238,21 @@ static void validate_dtypes_and_shapes(
       check_weight_and_infer_is_da8w4(inputs[0], w13_weights[0]);
   const bool has_s8_weights =
       w13_weights[0].scalar_type() == c10::kChar && !has_s4_weights;
-  if (has_s8_weights || has_s4_weights) {
-    validate_weight_scales(w13_scales, num_active, "weight_scales");
+  if (has_s8_weights || has_s4_weights || e2m1_regime) {
+    validate_weight_scales(w13_scales, num_active, "weight_scales",
+                           e2m1_regime ? num_total : num_active, e2m1_regime);
   }
   if (input_is_s8) {
     ZENTORCH_CHECK(has_s8_weights || has_s4_weights,
                    "zentorch_group_matmul: int8 inputs require DA8W8/DA8W4 "
                    "weights");
   }
-  // Gate the per-expert DA8W4 scale checks once: validate_weight_scales above
+  // Gate the per-expert group-scale checks once: validate_weight_scales above
   // is what guarantees the list is sized and populated, and it only runs with
   // checks enabled, so the loop must not index the list otherwise.
-  const bool check_da8w4_scales = has_s4_weights && checks_enabled();
+  const bool check_group_scales =
+      (has_s4_weights || e2m1_regime) && checks_enabled();
+  const char *group_regime = e2m1_regime ? "E2M1" : "DA8W4";
 
   // s8 activations still pair with bf16 bias (hidden-state dtype).
   const auto bias_dtype = input_is_s8 ? c10::kBFloat16 : ref_dtype;
@@ -235,12 +281,18 @@ static void validate_dtypes_and_shapes(
                      w13_bias[op_idx]->scalar_type(),
                      ") must match the activation dtype (", bias_dtype, ")");
     }
+  }
 
-    // DA8W4 requires per-group [G, N] weight scales; K_ref is the shared
-    // unpacked contraction dim for every W13 expert.
-    if (check_da8w4_scales) {
-      validate_da8w4_weight_scale(*w13_scales[op_idx], w13_weight.size(0),
-                                  K_ref, op_idx, "weight_scales");
+  // DA8W4 and E2M1 require per-group [G, N] weight scales; K_ref is the shared
+  // unpacked contraction dim for every W13 expert. The E2M1 tail is checked
+  // too: the prepack warm packs those scales with their weight.
+  if (check_group_scales) {
+    for (int op_idx = 0; op_idx < num_total; ++op_idx) {
+      if (!scale_is_given(w13_scales, op_idx, num_active))
+        continue;
+      validate_group_weight_scale(*w13_scales[op_idx],
+                                  w13_weights[op_idx].size(0), K_ref, op_idx,
+                                  "weight_scales", group_regime);
     }
   }
 
@@ -322,13 +374,18 @@ static void validate_w2_params(
   const bool has_s4_w2 =
       check_weight_and_infer_is_da8w4(inputs[0], w13_weights[0]);
   const bool has_s8_w2 = w2_ref_dtype == c10::kChar && !has_s4_w2;
+  // Same reasoning for E2M1: w2 is packed exactly when w13 is, so read the
+  // regime off w13 rather than re-deriving it from w2's own last dim.
+  const bool e2m1_w2 = is_e2m1_weight(w13_weights[0]);
 
-  if (has_s8_w2 || has_s4_w2) {
-    validate_weight_scales(w2_scales, num_active, "w2_scales");
+  if (has_s8_w2 || has_s4_w2 || e2m1_w2) {
+    validate_weight_scales(w2_scales, num_active, "w2_scales",
+                           e2m1_w2 ? num_total : num_active, e2m1_w2);
   }
-  // Gate the per-expert DA8W4 scale checks once, as on the w13 side: the scale
+  // Gate the per-expert group-scale checks once, as on the w13 side: the scale
   // list is only known to be sized and populated when the checks are enabled.
-  const bool check_da8w4_w2_scales = has_s4_w2 && checks_enabled();
+  const bool check_group_w2_scales = (has_s4_w2 || e2m1_w2) && checks_enabled();
+  const char *group_regime = e2m1_w2 ? "E2M1" : "DA8W4";
 
   // Validate every w2 weight (active + inactive prepack tail).
   for (int op_idx = 0; op_idx < num_total; ++op_idx) {
@@ -349,23 +406,27 @@ static void validate_w2_params(
     // has_s4_w2 applies to every expert: w2 weights are per-expert slices of
     // one stacked tensor, so they share w2_weights[0]'s dtype, and the regime
     // is decided by w13. As on the w13 side, a packed s4 w2 is exempt from the
-    // K_in match; its ldb_down comes from the down-projection input dim.
+    // K_in match; ldb_down comes from the down-projection input dim. E2M1
+    // packs two codes per byte.
     if (!has_s4_w2) {
-      ZENTORCH_CHECK(w2_w.size(1) == w2_input_dim,
-                     "zentorch_group_matmul: w2_weights[", op_idx, "] K_in (",
-                     w2_w.size(1),
+      const int64_t w2_K = e2m1_w2 ? 2 * w2_w.size(1) : w2_w.size(1);
+      ZENTORCH_CHECK(w2_K == w2_input_dim, "zentorch_group_matmul: w2_weights[",
+                     op_idx, "] K_in (", w2_K,
                      ") must match the down-projection input "
                      "dim (",
                      w2_input_dim, ")");
     }
     ZENTORCH_CHECK(
-        w2_dtype == ref_dtype || w2_dtype == c10::kChar || has_s4_w2,
+        e2m1_w2
+            ? w2_dtype == c10::kByte
+            : (w2_dtype == ref_dtype || w2_dtype == c10::kChar || has_s4_w2),
         "zentorch_group_matmul: w2_weights[", op_idx, "] dtype (", w2_dtype,
         ") must be ", ref_dtype,
-        ", int8 (DA8W8), or packed s4 (DA8W4: int32 [N,K/8] or int8 [N,K/2])");
+        ", int8 (DA8W8), packed s4 (DA8W4: int32 [N,K/8] or int8 [N,K/2]), or "
+        "E2M1 (uint8 codes + float8_e8m0fnu scales)");
   }
 
-  // Validate active-only w2 biases and DA8W4 w2 scales.
+  // Validate active-only w2 biases.
   for (int op_idx = 0; op_idx < num_active; ++op_idx) {
     const int64_t K_out = w2_weights[op_idx]->size(0);
     if (has_tensor(w2_bias[op_idx])) {
@@ -377,16 +438,21 @@ static void validate_w2_params(
           "D, size ", w2_bias[op_idx]->size(0), ", dtype ",
           w2_bias[op_idx]->scalar_type());
     }
+  }
 
-    // DA8W4 down-projection scales must be per-group [G, K_out]; the unpacked
-    // contraction dim is the down-projection input dim (N/2 gated, N
-    // otherwise).
-    if (check_da8w4_w2_scales) {
+  // DA8W4 and E2M1 down-projection scales must be per-group [G, K_out]; the
+  // unpacked contraction dim is the down-projection input dim (N/2 gated, N
+  // otherwise). The E2M1 tail is checked too, as on the w13 side.
+  if (check_group_w2_scales) {
+    for (int op_idx = 0; op_idx < num_total; ++op_idx) {
+      if (!scale_is_given(w2_scales, op_idx, num_active))
+        continue;
       const int64_t w2_input_dim = use_gated_act
                                        ? w13_weights[op_idx].size(0) / 2
                                        : w13_weights[op_idx].size(0);
-      validate_da8w4_weight_scale(*w2_scales[op_idx], K_out, w2_input_dim,
-                                  op_idx, "w2_scales");
+      validate_group_weight_scale(*w2_scales[op_idx],
+                                  w2_weights[op_idx]->size(0), w2_input_dim,
+                                  op_idx, "w2_scales", group_regime);
     }
   }
 }
@@ -535,10 +601,11 @@ void zentorch_group_matmul_out_impl(
   // Full-width int8 is DA8W8 (s8); an int8 DA8W4 container is excluded here.
   const bool has_s8_weights =
       w13_weights[0].scalar_type() == c10::kChar && !has_s4_weights;
+  const bool has_e2m1_weights = is_e2m1_weight(w13_weights[0]);
   // Holds src_scale tensors for dynamic DA8W8 (keeps them alive until kernel
   // returns)
   std::vector<torch::stable::Tensor> temp_src_scales;
-  if (has_s8_weights || has_s4_weights) {
+  if (has_s8_weights || has_s4_weights || has_e2m1_weights) {
     temp_src_scales.reserve(num_active);
   }
 
@@ -561,7 +628,8 @@ void zentorch_group_matmul_out_impl(
   // are filled only for [0, num_active); inactive-tail entries keep
   // `dtypes.wei` set and the rest at their defaults — uniformity checks
   // and prepack only read [0, num_active) and `params[0]` respectively,
-  // so the tail's defaulted fields are never observed.
+  // so the tail's defaulted fields are never observed, apart from the MXFP4
+  // scale descriptor filled below.
   std::vector<zendnnl::lowoha::matmul::matmul_params> params(num_total);
 
   // Fused MoE (Op1 → activation → Op2) setup
@@ -573,11 +641,21 @@ void zentorch_group_matmul_out_impl(
     const auto &w13_weight = w13_weights[op_idx];
     N_vec[op_idx] = w13_weight.size(0);
     weight_ptrs[op_idx] = w13_weight.data_ptr();
-    if (has_s4_weights) {
-      // Packed [N, K/8] int32: logical K and ldb are both the unpacked K.
+    if (has_s4_weights || has_e2m1_weights) {
+      // Packed s4 ([N, K/8] int32 or [N, K/2] int8) or E2M1 codes
+      // ([N, K/2] uint8): logical K and ldb are both the unpacked K.
       K_vec[op_idx] = static_cast<int>(unpacked_K_w13);
       ldb_vec[op_idx] = static_cast<int>(unpacked_K_w13);
-      params[op_idx].dtypes.wei = data_type_t::s4;
+      params[op_idx].dtypes.wei =
+          has_e2m1_weights ? data_type_t::f4_e2m1 : data_type_t::s4;
+      // ZenDNN packs MXFP4 scales with the codes, so the prepack warm needs
+      // the inactive tail's scales too; active experts get theirs below.
+      if (has_e2m1_weights && op_idx >= num_active &&
+          static_cast<size_t>(op_idx) < w13_scales.size() &&
+          has_tensor(w13_scales[op_idx])) {
+        set_scale_desc(params[op_idx].quant_params.wei_scale,
+                       *w13_scales[op_idx]);
+      }
     } else {
       K_vec[op_idx] = w13_weight.size(1);
       ldb_vec[op_idx] = w13_weight.stride(0);
@@ -621,20 +699,18 @@ void zentorch_group_matmul_out_impl(
         bias_defined ? get_zendnnl_dtype(*w13_bias[op_idx]) : data_type_t::none;
     params[op_idx].plugin_op = zentorch_op_name;
 
-    // DA8W8/DA8W4: s8 compute. s8 src uses caller scales (no re-quant);
-    // bf16 src allocates {M,1} and lets ZenDNN fill them.
-    if (has_s8_weights || has_s4_weights) {
+    // DA8W8/DA8W4 and E2M1: s8 compute. s8 src uses caller scales (no
+    // re-quant); bf16 src allocates {M,1} and lets ZenDNN fill them.
+    if (has_s8_weights || has_s4_weights || has_e2m1_weights) {
       params[op_idx].dtypes.compute = data_type_t::s8;
       zendnnl::lowoha::matmul::matmul_quantization_params_t qparams{};
 
+      ZENTORCH_CHECK(static_cast<size_t>(op_idx) < w13_scales.size() &&
+                         has_tensor(w13_scales[op_idx]),
+                     "zentorch_group_matmul: weight_scales[", op_idx,
+                     "] is required for a quantized weight");
       const auto &ws = *w13_scales[op_idx];
-      qparams.wei_scale.buff = ws.data_ptr();
-      qparams.wei_scale.dt = get_zendnnl_dtype(ws);
-      auto ws_dims = ws.sizes().vec();
-      if (ws_dims.size() == 1) {
-        ws_dims = {1, ws_dims[0]};
-      }
-      qparams.wei_scale.dims = ws_dims;
+      set_scale_desc(qparams.wei_scale, ws);
 
       const int64_t M = input.size(0);
       if (input_is_s8) {
@@ -657,9 +733,17 @@ void zentorch_group_matmul_out_impl(
         }
       } else {
         params[op_idx].dynamic_quant = true;
-        auto src_scale_tensor = empty_column_like(ws, M);
+        // The source scale takes the weight scale's dtype, as DLP requires,
+        // except for E2M1: E8M0 is not a source-scale type, and only the custom
+        // kernel serves E2M1, so it takes f32.
+        int32_t src_scale_dtype = aoti_torch_dtype_float32();
+        if (!has_e2m1_weights) {
+          TORCH_ERROR_CODE_CHECK(
+              aoti_torch_get_dtype(ws.get(), &src_scale_dtype));
+        }
+        auto src_scale_tensor = empty_column_like(ws, M, src_scale_dtype);
         qparams.src_scale.buff = src_scale_tensor.data_ptr();
-        qparams.src_scale.dt = get_zendnnl_dtype(ws);
+        qparams.src_scale.dt = get_zendnnl_dtype(src_scale_tensor);
         qparams.src_scale.dims = {M, 1};
         temp_src_scales.push_back(std::move(src_scale_tensor));
       }
@@ -730,7 +814,7 @@ void zentorch_group_matmul_out_impl(
     for (int op_idx = 0; op_idx < num_total; ++op_idx) {
       fused_moe.down_weight[op_idx] = w2_weights[op_idx]->data_ptr();
       fused_moe.N_down[op_idx] = w2_weights[op_idx]->size(0);
-      if (has_s4_weights) {
+      if (has_s4_weights || has_e2m1_weights) {
         // ldb_down is the unpacked K_down (down-proj input dim: N/2 gated, N
         // otherwise), mirroring the W13 metadata above.
         const int64_t unpacked_K_down = use_gated_act
@@ -761,20 +845,20 @@ void zentorch_group_matmul_out_impl(
       }
     }
 
-    // Populate Op2 weight scales when w2 weights are quantized (DA8W8/DA8W4).
+    // Populate Op2 weight scales when w2 weights are quantized (DA8W8/DA8W4
+    // or E2M1, whose per-group {G, N} scales are ordinary dequant scales).
     if (!w2_scales.empty()) {
-      fused_moe.down_scale.resize(num_active);
-      for (int op_idx = 0; op_idx < num_active; ++op_idx) {
+      // E2M1 also carries the inactive tail's scales, as on the w13 side.
+      const int n_given = static_cast<int>(w2_scales.size());
+      ZENTORCH_CHECK(n_given >= num_active, "zentorch_group_matmul: w2_scales",
+                     ".size() (", n_given, ") must cover the ", num_active,
+                     " active experts");
+      const int n_down_scales =
+          has_e2m1_weights ? std::min(n_given, num_total) : num_active;
+      fused_moe.down_scale.resize(n_down_scales);
+      for (int op_idx = 0; op_idx < n_down_scales; ++op_idx) {
         if (has_tensor(w2_scales[op_idx])) {
-          const auto &ws = *w2_scales[op_idx];
-          auto &q = fused_moe.down_scale[op_idx];
-          q.buff = ws.data_ptr();
-          q.dt = get_zendnnl_dtype(ws);
-          auto ws_dims = ws.sizes().vec();
-          if (ws_dims.size() == 1) {
-            ws_dims = {1, ws_dims[0]};
-          }
-          q.dims.assign(ws_dims.begin(), ws_dims.end());
+          set_scale_desc(fused_moe.down_scale[op_idx], *w2_scales[op_idx]);
         }
       }
     }

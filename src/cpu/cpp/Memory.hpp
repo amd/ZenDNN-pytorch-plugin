@@ -38,6 +38,8 @@ inline data_type_t get_zendnnl_dtype(c10::ScalarType dtype) {
     return data_type_t::s8;
   case c10::kHalf:
     return data_type_t::f16;
+  case c10::ScalarType::Float8_e8m0fnu:
+    return data_type_t::f8_e8m0;
   default:
     ZENTORCH_CHECK(false, "Unsupported data type.");
     return data_type_t::f32; // unreachable; satisfies -Werror=return-type

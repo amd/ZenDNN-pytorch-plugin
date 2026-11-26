@@ -100,6 +100,10 @@ def _is_gate_up_halves(match):
         and match.kwargs["is_weight_prepacked"]
     ):
         return False
+    # zentorch_linear_gated_act has no MXFP4 route, and uint8 is not one of the
+    # containers it infers a regime from, so it would read E2M1 codes as s8.
+    if match.kwargs["weight"].meta["val"].dtype == torch.uint8:
+        return False
     up = match.output_node().args[1]
     gate = next(n for n in match.nodes if n.target == aten.slice.Tensor and n is not up)
     gate_up = gate.args[0].meta["val"]

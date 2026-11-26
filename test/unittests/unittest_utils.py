@@ -161,6 +161,12 @@ from zentorch_test_utils import (  # noqa: 402 # noqa: F401
     GROUP_MATMUL_DA8W4_HIDDEN_VALUES,
     GROUP_MATMUL_DA8W4_INTER_VALUES,
     GROUP_MATMUL_DA8W4_GROUP_SIZE_VALUES,
+    GROUP_MATMUL_MXFP4_HIDDEN_VALUES,
+    GROUP_MATMUL_MXFP4_INTER_VALUES,
+    GROUP_MATMUL_MXFP4_GROUP_SIZE_VALUES,
+    WOQ_MXFP4_IN_FEATURES_OPT,
+    WOQ_MXFP4_OUT_FEATURES_OPT,
+    WOQ_MXFP4_GROUP_SIZE_OPT,
     GroupMatmulWeights,
     GROUP_MATMUL_WEIGHTS_DEF,
     # add_xD variables
@@ -274,6 +280,32 @@ def dynamic_quant_dequant_per_token(x):
     scale = amax / 127.0
     xq = torch.clamp(torch.round(xf / scale), -128, 127)
     return xq * scale
+
+
+# Written out rather than taken from the library, so a wrong decode table there
+# cannot also be wrong here.
+_E2M1 = torch.tensor(
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
+)
+MXFP4_GROUP = 32
+
+
+def e8m0(exponents):
+    return exponents.to(torch.uint8).view(torch.float8_e8m0fnu)
+
+
+def e2m1_weight(gen, n, k, group_size=MXFP4_GROUP):
+    """[N, K/2] E2M1 codes (low nibble = even k), their [G, N] E8M0 scales as
+    the checkpoint stores them, and the f32 [N, K] weight they stand for."""
+    codes = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, generator=gen)
+    values = torch.stack(
+        [_E2M1[(codes & 0xF).long()], _E2M1[(codes >> 4).long()]], dim=-1
+    ).reshape(n, k)
+    exponents = torch.randint(124, 129, (k // group_size, n), generator=gen)
+    scale = torch.exp2(exponents.float() - 127)
+    dequant = values * scale.t().repeat_interleave(group_size, dim=1)
+    return codes, e8m0(exponents), dequant
 
 
 def build_quant_moe_data(

@@ -22,6 +22,7 @@ from unittest_utils import (  # noqa: 402
     GROUP_MATMUL_DA8W4_HIDDEN_VALUES,
     GROUP_MATMUL_DA8W4_INTER_VALUES,
     GROUP_MATMUL_INT8_GATED_K_VALUES,
+    MXFP4_GROUP,
     AddmmTestCase,
     GroupMatmulTestCase,
     GroupMatmulWeights,
@@ -30,6 +31,7 @@ from unittest_utils import (  # noqa: 402
     cpp_wrapper_opt,
     default_tolerance,
     dynamic_quant_dequant_per_token,
+    e2m1_weight,
     freeze_opt,
     has_zentorch,
     reset_dynamo,
@@ -153,8 +155,8 @@ class Custom_Model_Torch_Linear_Gated_Act(nn.Module):
 
 
 class Custom_Model_QLinear_Gated_Act(nn.Module):
-    """DA8W8 / DA8W4 gate/up zentorch_dynamic_qlinear, act(gate) * up and a
-    down projection, as vLLM's Zen path emits them."""
+    """DA8W8 / DA8W4 / MXFP4 gate/up zentorch_dynamic_qlinear, act(gate) * up
+    and a down projection, as vLLM's Zen path emits them."""
 
     def __init__(self, hidden, w13, w13_scale, dtype, bias=None):
         super().__init__()
@@ -438,6 +440,8 @@ class Test_QLinear_Gated_Act_Fusion_Model(
         bias_opt_list=[False],
         k_list=GROUP_MATMUL_INT8_GATED_K_VALUES,
         weight_mode=GroupMatmulWeights.INT8,
+        # Three cold compiles in the first example exceed the default deadline.
+        time_out=60000,
     )
     @torch.inference_mode()
     def test_qlinear_gated_act_skip_unsupported_model(self, dtype):
@@ -446,12 +450,18 @@ class Test_QLinear_Gated_Act_Fusion_Model(
         w13_scale = self.data.w13_scales_gated[0]
         hidden = x.shape[-1]
         dq_w13 = w13.float() * w13_scale.float().unsqueeze(1)
+        # MXFP4 needs K to be a multiple of its block, which the drawn K is not.
+        gen = torch.Generator().manual_seed(0)
+        mx_codes, mx_scale, mx_dq = e2m1_weight(gen, 2 * MXFP4_GROUP, 2 * MXFP4_GROUP)
+        mx_x = torch.randn(x.shape[0], 2 * MXFP4_GROUP, generator=gen).to(torch.bfloat16)
         # The [M, I] output is written directly, which ZenDNN does not support
-        # for fp32, or with a gate/up bias at prompt-sized M.
+        # for fp32, or with a gate/up bias at prompt-sized M; and
+        # zentorch_linear_gated_act has no MXFP4 route at all.
         cases = {
             "fp32": (
                 Custom_Model_QLinear_Gated_Act(hidden, w13, w13_scale, torch.float32),
                 x.float(),
+                dq_w13,
             ),
             "gate/up bias": (
                 Custom_Model_QLinear_Gated_Act(
@@ -459,13 +469,21 @@ class Test_QLinear_Gated_Act_Fusion_Model(
                     bias=self.data.w13_bias_gated[0],
                 ),
                 x,
+                dq_w13,
+            ),
+            "mxfp4": (
+                Custom_Model_QLinear_Gated_Act(
+                    mx_x.shape[-1], mx_codes, mx_scale, torch.bfloat16
+                ),
+                mx_x,
+                mx_dq,
             ),
         }
-        for name, (model, model_input) in cases.items():
+        for name, (model, model_input, dq) in cases.items():
             with self.subTest(case=name):
                 self._check_fusion(
                     model, model_input, 0, atol=QUANT_ATOL, rtol=QUANT_RTOL,
-                    reference=model.reference(model_input, dq_w13, fused=False),
+                    reference=model.reference(model_input, dq, fused=False),
                 )
 
 

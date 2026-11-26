@@ -16,6 +16,13 @@
 
 namespace zentorch {
 
+// MXFP4: uint8 E2M1 codes [.., N, K/2] with the checkpoint's E8M0 block
+// scales as float8_e8m0fnu {K/32, N}. uint8 has no other meaning as a weight
+// here, so it marks the regime alone; decided from one weight like DA8W4.
+inline bool is_e2m1_weight(const torch::stable::Tensor &weight) {
+  return weight.scalar_type() == c10::ScalarType::Byte;
+}
+
 // Infers the weight-quant mode from the input/weight shapes and weight dtype:
 // true for DA8W4 (s4 packed 2-per-int8 or 8-per-int32), false for DA8W8 (s8) or
 // a non-int8/int32 weight. Expects a 2D [N, K-dim] weight; K-dim is the
@@ -73,24 +80,30 @@ check_weight_and_infer_is_da8w4(const torch::stable::Tensor &input,
 
 // Fills the matmul_direct dtypes and quant params for dynamic per-token s8
 // activations x s8 (DA8W8, per-channel {N} or {1, N} scales) or s4 (DA8W4,
-// per-group {G, N} scales) weights of a [N, K-dim] weight.
+// per-group {G, N} scales) weights of a [N, K-dim] weight.  `is_e2m1` selects
+// MXFP4, which is four-bit like DA8W4 but carries f8_e8m0 block scales.
 inline void
 set_dynamic_quant_params(zendnnl::lowoha::matmul::matmul_params &params,
                          const torch::stable::Tensor &weight_scales, int64_t M,
-                         int64_t N, bool is_da8w4) {
-  params.dtypes.wei = is_da8w4 ? data_type_t::s4 : data_type_t::s8;
+                         int64_t N, bool is_da8w4, bool is_e2m1 = false) {
+  params.dtypes.wei = is_e2m1    ? data_type_t::f4_e2m1
+                      : is_da8w4 ? data_type_t::s4
+                                 : data_type_t::s8;
   params.dtypes.compute = data_type_t::s8;
   params.dynamic_quant = true;
 
   // Dynamic per-token source scale: buffer computed at runtime by the kernel.
-  // src_scale.dt must match wei_scale.dt (DLP backend requirement).
+  // src_scale.dt must match wei_scale.dt (DLP backend requirement), except on
+  // MXFP4, which only the custom kernel serves and where E8M0 is not a
+  // source-scale type.
   params.quant_params.src_scale.buff = nullptr;
-  params.quant_params.src_scale.dt = get_zendnnl_dtype(weight_scales);
+  params.quant_params.src_scale.dt =
+      is_e2m1 ? data_type_t::f32 : get_zendnnl_dtype(weight_scales);
   params.quant_params.src_scale.dims = {M, 1};
 
   params.quant_params.wei_scale.buff = weight_scales.data_ptr();
   params.quant_params.wei_scale.dt = get_zendnnl_dtype(weight_scales);
-  if (is_da8w4) {
+  if (is_da8w4 || is_e2m1) {
     params.quant_params.wei_scale.dims = {weight_scales.size(0), N};
   } else {
     // Per-channel: normalize 1D {N} to 2D {1, N} as required by LowOHA.
@@ -115,17 +128,25 @@ inline void check_prepacked_weight_is_da8w8(bool is_weight_prepacked,
 
 // Dynamic-quant weight scales are read through a raw data_ptr() in the dtype
 // set_dynamic_quant_params passes to ZenDNN. Checked only with
-// ZENTORCH_ENABLE_CHECKS=1.
+// ZENTORCH_ENABLE_CHECKS=1. MXFP4 takes its E8M0 block scales and nothing else.
 inline void
 check_dynamic_quant_weight_scales(const torch::stable::Tensor &weight_scales,
-                                  std::string_view op_name) {
+                                  std::string_view op_name,
+                                  bool is_e2m1 = false) {
   if (!zentorch_checks_enabled()) {
     return;
   }
-  ZENTORCH_CHECK(weight_scales.scalar_type() == c10::kFloat ||
-                     weight_scales.scalar_type() == c10::kBFloat16,
-                 op_name, ": weight_scales must be float32 or bfloat16, got ",
-                 weight_scales.scalar_type());
+  if (is_e2m1) {
+    ZENTORCH_CHECK(weight_scales.scalar_type() ==
+                       c10::ScalarType::Float8_e8m0fnu,
+                   op_name, ": E2M1 weight_scales must be float8_e8m0fnu, got ",
+                   weight_scales.scalar_type());
+  } else {
+    ZENTORCH_CHECK(weight_scales.scalar_type() == c10::kFloat ||
+                       weight_scales.scalar_type() == c10::kBFloat16,
+                   op_name, ": weight_scales must be float32 or bfloat16, got ",
+                   weight_scales.scalar_type());
+  }
   ZENTORCH_CHECK(weight_scales.is_contiguous(), op_name,
                  ": weight_scales must be contiguous; the calling replacement "
                  "path must normalize it");

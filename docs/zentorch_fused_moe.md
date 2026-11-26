@@ -138,12 +138,12 @@ torch.ops.zentorch.zentorch_fused_moe(
 | Constraint | Condition |
 |-----------|-----------|
 | `output` | 2D `[T, H]`, same dtype as `input`. Incoming contents are fully overwritten, so zero-init is not required |
-| `input` dtype | `torch.bfloat16`, `torch.float32`, or `torch.float16` (fp16 requires AVX-512 FP16 hardware support); bf16 **only** when weights are int8 (DA8W8) or packed s4 |
+| `input` dtype | `torch.bfloat16`, `torch.float32`, or `torch.float16` (fp16 requires AVX-512 FP16 hardware support); bf16 **only** when weights are int8 (DA8W8), packed s4, or MXFP4 |
 | `input` layout | 2D `[T, H]`, contiguous |
-| `w13`, `w2` dtype | Same dtype as `input`, `torch.int8` at full K (dynamic A8W8), or packed s4 (`torch.int32` at K/8, `torch.int8` at K/2). `w13` and `w2` must share one dtype. |
-| `w13`, `w2` shape | 3D, leading dim `E`; DA8W4 packs the K dim by the container's factor (`[E, N, K/8]` int32 or `[E, N, K/2]` int8) |
-| `w13_scales` | Required when `w13` is DA8W8 or packed s4. DA8W8 `[E, N]`/`[E, G, N]`; DA8W4 `[E, G, N]` (per-group), f32/bf16. `None` for bf16/f32/fp16. |
-| `w2_scales` | Required when `w2` is DA8W8 or packed s4. DA8W8 `[E, K_out]`/`[E, G, K_out]`; DA8W4 `[E, G, H]` (per-group), f32/bf16. `None` for bf16/f32/fp16. |
+| `w13`, `w2` dtype | Same dtype as `input`, `torch.int8` at full K (dynamic A8W8), packed s4 (`torch.int32` at K/8, `torch.int8` at K/2), or MXFP4 E2M1 codes (`torch.uint8` at K/2). `w13` and `w2` must share one dtype. |
+| `w13`, `w2` shape | 3D, leading dim `E`; DA8W4 packs the K dim by the container's factor (`[E, N, K/8]` int32 or `[E, N, K/2]` int8) and MXFP4 is `[E, N, K/2]` uint8 |
+| `w13_scales` | Required when `w13` is DA8W8, packed s4, or MXFP4. DA8W8 `[E, N]`/`[E, G, N]`; DA8W4 `[E, G, N]` (per-group), f32/bf16; MXFP4 `[E, G, N]` with `G = K/32`, `float8_e8m0fnu`. `None` for bf16/f32/fp16. |
+| `w2_scales` | Required when `w2` is DA8W8, packed s4, or MXFP4. DA8W8 `[E, K_out]`/`[E, G, K_out]`; DA8W4 `[E, G, H]` (per-group), f32/bf16; MXFP4 `[E, G, H]`, `float8_e8m0fnu`. `None` for bf16/f32/fp16. |
 | `w13_bias`, `w2_bias` | `None` or 2D `[E, …]`, same dtype as `input`. |
 | `topk_weights` | 2D `[T, K]`, `torch.float32`, contiguous |
 | `topk_id` | 2D `[T, K]`, `torch.int32`, contiguous, values in `[0, E)` |
@@ -222,7 +222,7 @@ grouped_inputs[2]  (active_idx 2 = expert 1, M=2) = [ input[1], input[2] ]
 
 With the active set known, the op:
 
-1. Builds **size-E** `w13` / `w2` slice lists (active experts in `active_expert_ids` order at `[0, E_a)`, then inactive experts in original `[0, E)` order) so ZenDNN's prepack warmer sees every expert. Bias and weight-scale lists stay **size E_a**. Slices come from `ExpertSliceCache` (process-lifetime per-tensor `select(0, e)` cache, keyed by `data_ptr()`; tests flush via `zentorch_flush_moe_weight_cache`). Scale slicing runs whenever `w13_scales` / `w2_scales` are defined (DA8W8 and DA8W4) — there is no torchao check in C++.
+1. Builds **size-E** `w13` / `w2` slice lists (active experts in `active_expert_ids` order at `[0, E_a)`, then inactive experts in original `[0, E)` order) so ZenDNN's prepack warmer sees every expert. Bias lists stay **size E_a**, and so do weight-scale lists for every regime but MXFP4: its packs embed the scales, so an inactive expert can only be pre-packed if its scales are passed, and the scale lists are built at size E for it (see zentorch_group_matmul.md §6.4). Slices come from `ExpertSliceCache` (process-lifetime per-tensor `select(0, e)` cache, keyed by `data_ptr()`; tests flush via `zentorch_flush_moe_weight_cache`). Scale slicing runs whenever `w13_scales` / `w2_scales` are defined (DA8W8 and DA8W4) — there is no torchao check in C++.
 2. Builds `row_ptrs[T·K]`: for each `i`, `row_ptrs[i] = &grouped_inputs[a].data[pos * row_bytes]` with `row_bytes` from the **bf16/fp** grouping buffers. W2 writes per-expert outputs into those same buffers (float: src-reuse; unique-token: `gemm_outputs` / `dst_down` after W13 has consumed the packed int8 prefix), so `row_ptrs[i]` is where the `(t, k)`-th expert result lives when weighted-reduce runs.
 3. If `skip_weighted` is set, substitutes an all-ones weight vector (router weights have been pre-applied to `input` by the caller).
 4. Calls `zentorch_group_matmul_out_impl` once:
@@ -424,7 +424,16 @@ The DA8W4 regime is covered by `test/unittests/op_tests/test_fused_moe_da8w4.py`
 | `test_fused_moe_da8w4_accuracy` | Output matches the DA8W4 reference, with and without per-expert w13/w2 biases (`with_bias`) |
 | `test_fused_moe_da8w4_requires_bf16` | A float32 activation against packed s4 weights must raise |
 
-### 8.6 Known limitations
+### 8.6 MXFP4 tests
+
+The MXFP4 regime is covered by `test/unittests/op_tests/test_e2m1_weights.py`, which drives `zentorch_fused_moe` with `[E, N, K/2]` uint8 codes and `[E, G, N]` `float8_e8m0fnu` scales against a reference dequantized from a literal E2M1 table:
+
+| Test | Checks |
+|------|--------|
+| `test_fused_moe_matches_reference` | Output matches the reference with every expert routed (relative error < 5e-2) |
+| `test_fused_moe_with_idle_experts` | Routing that leaves four of six experts idle, so the scale lists carry the prepack tail; a second call then routes to the experts the first left idle, reading what the warm packed for them |
+
+### 8.7 Known limitations
 
 | Limitation | Detail |
 |------------|--------|
