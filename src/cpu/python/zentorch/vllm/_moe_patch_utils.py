@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # ******************************************************************************
-"""Shared helpers for the out-of-tree INT8 and WNA16 fused-MoE vLLM patches."""
+"""Shared helpers for zentorch's vLLM fused-MoE integrations."""
 
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ def run_select_experts(
     custom_routing_fn=None,
     renormalize=None,
 ):
-    """Monolithic-experts top-k routing used by both INT8 and WNA16 apply().
+    """Run top-k routing for zentorch's monolithic MoE experts.
 
     Custom routers (Gemma4) supply ``custom_routing_function``; invoke it here
     because monolithic experts own routing instead of the modular router.
@@ -110,10 +110,10 @@ def allocate_expert_biases(
     params_dtype,
     extra_weight_attrs: dict,
 ) -> None:
-    """Allocate ``w13_bias`` / ``w2_bias`` when the vanilla method never did.
+    """Allocate ``w13_bias`` / ``w2_bias`` when the INT8 method never did.
 
-    Both the INT8 and WNA16 compressed-tensors methods skip per-expert biases,
-    so gpt-oss-style checkpoints have nowhere to land them.
+    The compressed-tensors INT8 method skips per-expert biases, so
+    gpt-oss-style checkpoints have nowhere to land them.
     """
     if not getattr(moe, "has_bias", False):
         return
@@ -145,24 +145,18 @@ def allocate_expert_biases(
     set_weight_attrs(w2_bias, bias_attrs)
 
 
-def permute_swigluoai_w13(
-    layer,
-    *,
-    weight_attr: str = "w13_weight",
-    weight_dim: int = 1,
-    scale_dim: int = 1,
-) -> bool:
+def permute_swigluoai_w13(layer) -> bool:
     """Reorder w13 half-split -> interleaved for ZenDNN's gated activation.
 
-    Returns False when not SwiGLU-OAI; 2I sits at ``weight_dim`` (last for W4).
+    Returns False when the layer does not use SwiGLU-OAI.
     """
     act = getattr(layer, "activation", None)
     act = getattr(act, "value", act)
     if not (isinstance(act, str) and act.lower() == "swigluoai"):
         return False
 
-    weight = getattr(layer, weight_attr)
-    two_i = weight.size(weight_dim)
+    weight = layer.w13_weight
+    two_i = weight.size(1)
     i = two_i // 2
     device = weight.device
     perm = torch.stack(
@@ -175,9 +169,9 @@ def permute_swigluoai_w13(
 
     has_w13_bias = getattr(layer, "w13_bias", None) is not None
     logger.info(
-        "[zentorch][swigluoai-permute] Reordering %s half-split -> interleaved: "
+        "[zentorch][swigluoai-permute] Reordering w13_weight half-split "
+        "-> interleaved: "
         "E=%d, 2I=%d, I=%d, has_w13_bias=%s",
-        weight_attr,
         weight.size(0),
         two_i,
         i,
@@ -189,8 +183,8 @@ def permute_swigluoai_w13(
             tensor.data.index_select(dim, perm).contiguous(), requires_grad=False
         )
 
-    setattr(layer, weight_attr, _reorder(weight, weight_dim))
-    layer.w13_weight_scale = _reorder(layer.w13_weight_scale, scale_dim)
+    layer.w13_weight = _reorder(weight, 1)
+    layer.w13_weight_scale = _reorder(layer.w13_weight_scale, 1)
     if has_w13_bias:
         layer.w13_bias = _reorder(layer.w13_bias, 1)
     return True
@@ -209,7 +203,7 @@ def run_moe_patch_apply(
     missing_debug: bool = False,
     extra_guard: Callable[[], str | None] | None = None,
 ) -> bool:
-    """Shared apply() skeleton for the INT8 and WNA16 MoE module patches.
+    """Shared apply() skeleton for the INT8 MoE module patch.
 
     Resolves ``target`` (the class or module that carries ``flag``), returns
     early if it is already patched, optionally runs ``extra_guard``, then

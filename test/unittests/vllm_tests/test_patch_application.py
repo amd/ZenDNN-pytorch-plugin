@@ -135,29 +135,15 @@ class TestPatchApplication(unittest.TestCase):
                 "RMSNorm: ZENTORCH_NORM_FUSION=0 should leave rms_norm native",
             )
 
-    def test_wna16_moe_patch_scope(self):
-        """Applied until vLLM ships its own ZEN_CPU WNA16 MoE backend (0.31)."""
-        oracle_name = "vllm.model_executor.layers.fused_moe.oracle.int_wna16"
-        method_name = (
-            "vllm.model_executor.layers.quantization.compressed_tensors."
-            "compressed_tensors_moe.compressed_tensors_moe_wna16"
+    def test_wna16_zen_cpu_backend_is_native(self):
+        """vLLM provides the native ZEN_CPU WNA16 MoE backend."""
+        oracle = importlib.import_module(
+            "vllm.model_executor.layers.fused_moe.oracle.int_wna16"
         )
-        oracle = importlib.import_module(oracle_name)
-        method_cls = importlib.import_module(
-            method_name
-        ).CompressedTensorsWNA16MoEMethod
-        if hasattr(oracle.WNA16MoEBackend, "ZEN_CPU"):
-            self.assertFalse(hasattr(oracle, "_zentorch_wna16_oracle_patched"))
-            self.assertFalse(hasattr(method_cls, "_zentorch_wna16_moe_patched"))
-        else:
-            self._assert_applied(
-                "Wna16MoEOracle", oracle_name, None,
-                "_zentorch_wna16_oracle_patched", "backend_to_kernel_cls",
-            )
-            self._assert_applied(
-                "Wna16MoEMethod", method_name, "CompressedTensorsWNA16MoEMethod",
-                "_zentorch_wna16_moe_patched", "process_weights_after_loading",
-            )
+        self.assertTrue(
+            hasattr(oracle.WNA16MoEBackend, "ZEN_CPU"),
+            "supported vLLM must provide the native ZEN_CPU WNA16 backend",
+        )
 
     def test_sliding_window_alignment_is_native(self):
         """vLLM aligns CPU sliding-window blocks to 32 itself (what the removed

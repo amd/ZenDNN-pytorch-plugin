@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # ******************************************************************************
-"""Shared INT8 / WNA16 MoE patch helpers in ``zentorch.vllm._moe_patch_utils``."""
+"""Shared zentorch vLLM MoE helpers in ``zentorch.vllm._moe_patch_utils``."""
 
 import importlib.machinery
 import sys
@@ -134,32 +134,6 @@ class TestMoePatchUtils(unittest.TestCase):
         perm = torch.tensor([0, 2, 1, 3])
         torch.testing.assert_close(layer.w13_weight.data, weight[:, perm, :])
         torch.testing.assert_close(layer.w13_weight_scale.data, scale[:, perm])
-        torch.testing.assert_close(layer.w13_bias.data, bias[:, perm])
-
-    def test_permute_swigluoai_w13_interleaves_the_packed_w4_layout(self):
-        from zentorch.vllm._moe_patch_utils import permute_swigluoai_w13
-
-        # Packed W4 keeps 2I last: [E, K/8, 2I] weight and [E, groups, 2I] scale.
-        weight = torch.arange(2 * 3 * 4, dtype=torch.int32).reshape(2, 3, 4)
-        scale = torch.arange(2 * 2 * 4, dtype=torch.bfloat16).reshape(2, 2, 4)
-        layer = self._swigluoai_layer(weight, scale)
-        layer.w13_weight_packed = torch.nn.Parameter(
-            weight.clone(), requires_grad=False
-        )
-        bias = layer.w13_bias.detach().clone()
-
-        self.assertTrue(
-            permute_swigluoai_w13(
-                layer,
-                weight_attr="w13_weight_packed",
-                weight_dim=2,
-                scale_dim=2,
-            )
-        )
-
-        perm = torch.tensor([0, 2, 1, 3])
-        torch.testing.assert_close(layer.w13_weight_packed.data, weight[:, :, perm])
-        torch.testing.assert_close(layer.w13_weight_scale.data, scale[:, :, perm])
         torch.testing.assert_close(layer.w13_bias.data, bias[:, perm])
 
     def test_permute_swigluoai_w13_reads_an_enum_activation(self):

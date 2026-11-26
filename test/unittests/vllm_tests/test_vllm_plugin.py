@@ -19,7 +19,6 @@ from ._test_utils import load_source_vllm_module
 EXPECTED_PATCHES = [
     "TorchAO",
     "Int8MoE",
-    "Wna16MoE",
     "FusedMLP",
     "CPUSdpa",
     "DecoderPrefillSdpa",
@@ -42,6 +41,7 @@ REMOVED_PATCHES = [
     "MixtralMoELoader",
     "RMSNorm",
     "FusedMoE",
+    "Wna16MoE",
     "MMEncoderSdpa",
     "Wna16CanImplement",
     "SWBlockSize",

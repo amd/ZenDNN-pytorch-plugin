@@ -44,9 +44,6 @@ from zentorch.vllm._moe_class import (  # noqa: E402, F401
 from zentorch.vllm._int8_moe_patch import (  # noqa: E402, F401
     _apply_int8_moe_patch_impl,
 )
-from zentorch.vllm._wna16_moe_patch import (  # noqa: E402, F401
-    _apply_wna16_moe_patch_impl,
-)
 from zentorch.vllm._gdn_patch import (  # noqa: E402, F401
     _apply_gdn_patch,
 )
@@ -445,7 +442,6 @@ def _apply_cpu_sdpa_patch() -> bool:
 _PATCHES = (
     ("TorchAO", _apply_torchao_patch),
     ("Int8MoE", _apply_int8_moe_patch_impl),
-    ("Wna16MoE", _apply_wna16_moe_patch_impl),
     ("FusedMLP", _apply_fused_mlp_patch_impl),
     ("CPUSdpa", _apply_cpu_sdpa_patch),
     ("DecoderPrefillSdpa", _apply_prefill_sdpa_patch),
