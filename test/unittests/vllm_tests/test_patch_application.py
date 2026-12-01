@@ -40,6 +40,10 @@ _PATCH_TARGETS = [
      "QwenGatedDeltaNetAttention", "_zentorch_gdn_patched", "forward_cpu"),
     ("CPUSamplingWarmup", "vllm.v1.worker.gpu.warmup",
      "warmup_kernels", "_zentorch_drives_registry", None),
+    ("Da8w8Prepack",
+     "vllm.model_executor.kernels.linear.scaled_mm.zentorch",
+     "ZentorchInt8ScaledMMLinearKernel", "_zentorch_da8w8_prepack_patched",
+     "process_weights_after_loading"),
 ]
 
 # Pre-0.29 import-hook state to reset when testing those releases.

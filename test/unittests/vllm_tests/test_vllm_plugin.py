@@ -24,6 +24,7 @@ EXPECTED_PATCHES = [
     "DecoderPrefillSdpa",
     "GatedDeltaNet",
     "CPUSamplingWarmup",
+    "Da8w8Prepack",
 ]
 
 # Backports and shims that vLLM now does natively; they must stay gone.

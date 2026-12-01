@@ -72,10 +72,10 @@ prepack_weight_for_blocked_matmul_stable(const torch::stable::Tensor &weight_in,
                  "row-major- or transpose-contiguous.");
   const int64_t ldb = transposed ? in_strides[1] : in_strides[0];
 
-  // LOWOHA prepack (aocl_dlp_blocked); matmul reads it via mem_format_b = 'r'.
+  // LOWOHA prepack; matmul reads it via mem_format_b = 'r'. No algo is
+  // passed: ZenDNN chooses the prepack layout.
   zendnnl::lowoha::reorder::reorder_params_t rp;
   rp.is_prepack = true;
-  rp.prepack.algo = zendnnl::ops::matmul_algo_t::aocl_dlp_blocked;
   rp.prepack.wei_dtype = get_zendnnl_dtype(weight);
   rp.prepack.src_dtype = src_dtype;
   rp.prepack.K = K;

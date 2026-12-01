@@ -71,7 +71,8 @@ When both vLLM and the `zentorch` package are installed, vLLM automatically dete
 ├─────────────────────────────────────────────────────────────┤
 │  Monkey Patches (applied early)                             │
 │  ├── RMSNorm / TorchAO & fused MoE → zentorch kernels       │
-│  └── CompressedTensors W8A8 MoE → zentorch int8 MoE         │
+│  ├── CompressedTensors W8A8 MoE → zentorch int8 MoE         │
+│  └── DA8W8 linear → load-time weight prepack                │
 ├─────────────────────────────────────────────────────────────┤
 │  torch.compile (inductor + zentorch optimize_pass)          │
 │  └── Replaces aten ops with zentorch ops (mm, embedding)    │
@@ -149,7 +150,7 @@ No code changes are required. Once installed, simply run your vLLM inference wor
 
 ### Environment Configuration
 
-> **Note:** The plugin is recommended to be run with `ZENDNNL_MATMUL_ALGO=1` (the default).
+> **Note:** DA8W8 load-time weight prepack is on by default. Set `VLLM_ZENTORCH_WEIGHT_PREPACK=0` to turn it off, for example to use layerwise weight reload, which raises an error on a prepacked DA8W8 layer.
 
 #### Environment Variables
 
