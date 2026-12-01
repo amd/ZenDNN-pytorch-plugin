@@ -5,7 +5,7 @@
 
 # Run skillscope with the same graders as amd/skills, but install the harness
 # as a Python package instead of calling the reusable workflow (org Actions
-# policy does not allowlist amd/skillscope or astral-sh/setup-uv).
+# policy does not allowlist amd/skillgauge or astral-sh/setup-uv).
 # Only GitHub-owned actions are used.
 #
 # Based on:
@@ -37,7 +37,7 @@ permissions:
   contents: read
 
 env:
-  SKILLSCOPE: git+https://github.com/amd/skillscope@v0.1.3
+  SKILLSCOPE: git+https://github.com/amd/skillgauge@v0.1.3
   SKILLS_DIR: skills/serving-llms-on-epyc
 
 jobs:
