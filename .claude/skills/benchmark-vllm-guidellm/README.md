@@ -376,16 +376,16 @@ to at least 20× the largest concurrency level (3920, or 20× the top
 `EMBEDDING_CONCURRENCIES` level); the pre-flight warns when a value you set is
 below that.
 
-The load of the ZenDNN 6.1 blog embedding runs: 8 requests in flight per
-instance and 1024-token inputs. This sets only the load; per-model serve flags
-(for example `--runner pooling --trust-remote-code` for functiongemma and
-harrier) go in `EXTRA_VLLM_ARGS`.
+The recommended embedding load: 8 requests in flight per instance and
+1024-token inputs. This sets only the load; serve flags such as
+`--runner pooling --trust-remote-code` go in `EXTRA_VLLM_ARGS`, and the full
+settings are in [RECOMMENDED_SETTINGS.md](RECOMMENDED_SETTINGS.md#embedding-runs).
 
 ```bash
 EMBEDDING_SCENARIO=latency EMBEDDING_CONCURRENCIES=8 EMBEDDING_INPUT_LEN=1024 \
 EMBEDDING_NUM_PROMPTS=2000 VLLM_MAX_MODEL_LEN=2048 \
   ./run_sweep.sh -w embedding -N 1 --no-mem-limit \
-    -m "RedHatAI/embeddinggemma-300m | embgemma-300m"
+    -m "google/embeddinggemma-2 | embgemma-2"
 ```
 
 Results land under `results/embedding/`, one directory per run:

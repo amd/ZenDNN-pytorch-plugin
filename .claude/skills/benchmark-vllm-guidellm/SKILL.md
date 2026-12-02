@@ -279,7 +279,7 @@ Quantization (affects only the image, never how the model is loaded):
 
 To test in-container env vars without editing scripts, set
 `SET_ENV_VAR_BEFORE_VLLM_SERVE` to a shell prefix that ends in `&&`, e.g.
-`"export ZENDNNL_MATMUL_WEIGHT_CACHE=2 &&"`.
+`"export VLLM_CPU_INT4_W4A8=0 &&"` (W4A16).
 
 ## Stage 4: stack layout and memory
 
@@ -539,9 +539,11 @@ stack. Set `EMBEDDING_NUM_PROMPTS` to at least 20x the largest concurrency
 level); pre-flight warns below that.
 
 The recommended embedding load ([Embedding runs](RECOMMENDED_SETTINGS.md#embedding-runs))
-is 8 requests per instance with 1024-token input, and `run_sweep.sh` cannot set
-either yet: the latency scenario always runs 16-196 at 512 tokens. Tell the user
-before running that those points are not comparable with the recommended ones.
+is 8 requests per instance with 1024-token input: `EMBEDDING_SCENARIO=latency`,
+`EMBEDDING_CONCURRENCIES` = 8 x instances (`8` SI, `32` Turin MI, `64` Venice MI),
+`EMBEDDING_INPUT_LEN=1024`, and `VLLM_MAX_MODEL_LEN=2048` on the call (without
+it the context is derived as 1152). Without them the latency scenario runs the
+role's 16-196 at 512 tokens, which is not comparable with the recommended load.
 
 Nothing asserts that zentorch supports BERT-style encoders. With a stack up,
 confirm the runner loaded before a long sweep; if it fails, retry with
