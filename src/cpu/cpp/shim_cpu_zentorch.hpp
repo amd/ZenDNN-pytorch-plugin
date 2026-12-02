@@ -257,11 +257,13 @@ AOTI_TORCH_EXPORT AOTITorchError aoti_torch_cpu_zentorch_woq_linear_add_add_out(
 // Dynamic (per-token source) qlinear. Input is dynamically quantized to s8
 // inside the kernel; weight is pre-quantized (s8 [N, K] for DA8W8, or packed s4
 // [N, K/2] int8 / [N, K/8] int32 for DA8W4) with per-(channel|group)
-// weight_scales. The mode is inferred from the weight dtype/dims. B is the only
-// optional tensor.
+// weight_scales. The mode is inferred from the weight dtype/dims. B and
+// input_scales are the optional tensors. input_scales, when set, is a
+// per-token scale for an already-int8 activation.
 AOTI_TORCH_EXPORT AOTITorchError aoti_torch_cpu_zentorch_dynamic_qlinear(
     AtenTensorHandle X, AtenTensorHandle W, AtenTensorHandle weight_scales,
-    AtenTensorHandle *B, bool is_weight_prepacked, const char *zentorch_op_name,
+    AtenTensorHandle *B, AtenTensorHandle *input_scales,
+    bool is_weight_prepacked, const char *zentorch_op_name,
     AtenTensorHandle *ret0);
 
 // Out variant of the above: writes into `out` (first arg, per the *_out shim
@@ -269,7 +271,8 @@ AOTI_TORCH_EXPORT AOTITorchError aoti_torch_cpu_zentorch_dynamic_qlinear(
 AOTI_TORCH_EXPORT AOTITorchError aoti_torch_cpu_zentorch_dynamic_qlinear_out(
     AtenTensorHandle out, AtenTensorHandle X, AtenTensorHandle W,
     AtenTensorHandle weight_scales, AtenTensorHandle *B,
-    bool is_weight_prepacked, const char *zentorch_op_name);
+    AtenTensorHandle *input_scales, bool is_weight_prepacked,
+    const char *zentorch_op_name);
 
 AOTI_TORCH_EXPORT AOTITorchError aoti_torch_cpu_zentorch_fused_moe(
     AtenTensorHandle output, AtenTensorHandle input, AtenTensorHandle w13,

@@ -10,7 +10,7 @@ import os
 import torch
 import collections
 import importlib.util
-from typing import List
+from typing import Any, List, Optional
 
 # import the custom logging module
 from ._logging import get_logger
@@ -73,6 +73,14 @@ def get_tensor(fx_graph, node, arg_index=None):
             # while arg node in fx_graph generated through make_fx
             # will not be fake tensor
             return fx_graph._parameters[node.target]
+
+
+def node_val(node: Any) -> Optional[torch.Tensor]:
+    """The fake tensor recorded on an FX node, or None."""
+    if not isinstance(node, torch.fx.Node):
+        return None
+    val = node.meta.get("val")
+    return val if isinstance(val, torch.Tensor) else None
 
 
 # Compare all the args are same dtype or not

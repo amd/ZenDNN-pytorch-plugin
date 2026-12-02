@@ -742,13 +742,15 @@ AOTITorchError aoti_torch_cpu_zentorch_woq_linear_add_add_out(
 
 AOTITorchError aoti_torch_cpu_zentorch_dynamic_qlinear(
     AtenTensorHandle X, AtenTensorHandle W, AtenTensorHandle weight_scales,
-    AtenTensorHandle *B, bool is_weight_prepacked, const char *zentorch_op_name,
+    AtenTensorHandle *B, AtenTensorHandle *input_scales,
+    bool is_weight_prepacked, const char *zentorch_op_name,
     AtenTensorHandle *ret0) {
   ZENTORCH_AOTI_SHIM({
     auto tmp_result = zentorch::zentorch_dynamic_qlinear(
         stable_from_handle(X), stable_from_handle(W),
         stable_from_handle(weight_scales), stable_optional_from_handle(B),
-        is_weight_prepacked, zentorch_op_name);
+        stable_optional_from_handle(input_scales), is_weight_prepacked,
+        zentorch_op_name);
     *ret0 = handle_from_stable(tmp_result);
   });
 }
@@ -758,13 +760,15 @@ AOTITorchError aoti_torch_cpu_zentorch_dynamic_qlinear(
 AOTITorchError aoti_torch_cpu_zentorch_dynamic_qlinear_out(
     AtenTensorHandle out, AtenTensorHandle X, AtenTensorHandle W,
     AtenTensorHandle weight_scales, AtenTensorHandle *B,
-    bool is_weight_prepacked, const char *zentorch_op_name) {
+    AtenTensorHandle *input_scales, bool is_weight_prepacked,
+    const char *zentorch_op_name) {
   ZENTORCH_AOTI_SHIM({
     auto out_stable = stable_from_handle(out);
     zentorch::zentorch_dynamic_qlinear_out(
         stable_from_handle(X), stable_from_handle(W),
         stable_from_handle(weight_scales), stable_optional_from_handle(B),
-        is_weight_prepacked, zentorch_op_name, out_stable);
+        stable_optional_from_handle(input_scales), is_weight_prepacked,
+        zentorch_op_name, out_stable);
   });
 }
 

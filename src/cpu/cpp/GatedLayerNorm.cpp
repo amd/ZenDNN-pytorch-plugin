@@ -14,6 +14,13 @@
 // The gate may be a row-strided view (e.g. the u slice of the uvqk GEMM
 // output), and with concat the three slices are written in one pass.
 // The result is written into the caller-supplied `out`.
+//
+// output_dtype=int8 asks ZenDNN for a quantized normalization output: the
+// kernel quantizes the fp32 norm row directly to int8 and stores one float32
+// scale per row. It does not round that row to bf16 first. With concat, the
+// copied source is quantized from the bf16 input. The input and gate must
+// already be bf16. dynamic_qlinear consumes that int8 directly when
+// input_scales is set.
 
 #include "Memory.hpp"
 #include "Utils.hpp"
@@ -41,25 +48,6 @@ torch::stable::Tensor rows_view(const torch::stable::Tensor &t) {
              : torch::stable::contiguous(t);
 }
 
-bool is_float_dtype(const torch::stable::Tensor &t) {
-  return t.scalar_type() == c10::kBFloat16 || t.scalar_type() == c10::kFloat ||
-         t.scalar_type() == c10::kHalf;
-}
-
-/// Contiguous 1-D affine parameter, or nullopt when absent.
-std::optional<torch::stable::Tensor>
-affine(const std::string &op, const std::optional<torch::stable::Tensor> &t,
-       int64_t dim, const char *name) {
-  if (!t.has_value() || !t->defined())
-    return std::nullopt;
-  ZENTORCH_CHECK(t->dim() == 1 && t->size(0) == dim, op, ": ", name,
-                 " must be a 1-D tensor of size ", dim);
-  ZENTORCH_CHECK(is_float_dtype(*t), op, ": ", name,
-                 " must be bfloat16, float16 or float32");
-  ZENTORCH_CHECK(t->is_contiguous(), op, ": ", name, " must be contiguous");
-  return t;
-}
-
 } // namespace
 
 void zentorch_gated_layer_norm_out(
@@ -67,7 +55,9 @@ void zentorch_gated_layer_norm_out(
     const std::optional<torch::stable::Tensor> &weight,
     const std::optional<torch::stable::Tensor> &bias, double eps,
     const bool silu_gate, const bool concat,
-    const std::string &zentorch_op_name, torch::stable::Tensor &out) {
+    const std::optional<c10::ScalarType> &output_dtype,
+    const std::string &zentorch_op_name, torch::stable::Tensor &out,
+    std::optional<torch::stable::Tensor> scales) {
   const std::string &op = zentorch_op_name;
   ZENTORCH_CHECK(input.dim() == 2 && gate.dim() == 2, op,
                  ": input and gate must be 2 dimensional tensors but got ",
@@ -87,6 +77,13 @@ void zentorch_gated_layer_norm_out(
   const int64_t rows = input.size(0), dim = input.size(1);
   ZENTORCH_CHECK(dim > 0, op, ": the normalized dim must be non-empty");
   const int64_t cols = concat ? 3 * dim : dim;
+  const bool quantize_int8 =
+      output_dtype.has_value() && *output_dtype == c10::kChar;
+  if (output_dtype.has_value() && !quantize_int8) {
+    ZENTORCH_CHECK(*output_dtype == input.scalar_type(), op,
+                   ": output_dtype must be the input dtype or int8 but got ",
+                   *output_dtype);
+  }
   ZENTORCH_CHECK(out.dim() == 2, op,
                  ": out must be 2 dimensional tensor but got ", out.dim());
 
@@ -94,11 +91,37 @@ void zentorch_gated_layer_norm_out(
                  ": out must be [rows, dim], or [rows, 3 * dim] when "
                  "concat but got ",
                  out.size(0), " and ", out.size(1));
-  ZENTORCH_CHECK(out.scalar_type() == input.scalar_type(), op,
-                 ": out dtype must match input");
   ZENTORCH_CHECK(out.is_contiguous(), op, ": out must be contiguous");
+  if (quantize_int8) {
+    ZENTORCH_CHECK(input.scalar_type() == c10::kBFloat16 &&
+                       gate.scalar_type() == c10::kBFloat16,
+                   op, ": int8 output requires bfloat16 input and gate");
+    ZENTORCH_CHECK(out.scalar_type() == c10::kChar, op,
+                   ": out must be int8 when output_dtype is int8");
+    ZENTORCH_CHECK(tensor_defined(scales), op,
+                   ": int8 output requires a scales tensor");
+    ZENTORCH_CHECK(scales->scalar_type() == c10::kFloat && scales->dim() == 1 &&
+                       scales->size(0) == rows && scales->is_contiguous(),
+                   op, ": scales must be a contiguous float32 vector of ", rows,
+                   " rows");
+  } else {
+    ZENTORCH_CHECK(!tensor_defined(scales), op,
+                   ": scales is only used when output_dtype is int8");
+    ZENTORCH_CHECK(out.scalar_type() == input.scalar_type(), op,
+                   ": out dtype must match input");
+  }
   const auto w = affine(op, weight, dim, "weight");
   const auto b = affine(op, bias, dim, "bias");
+  if (quantize_int8) {
+    if (w)
+      ZENTORCH_CHECK(w->scalar_type() == c10::kFloat ||
+                         w->scalar_type() == c10::kBFloat16,
+                     op, ": int8 output weight must be float32 or bfloat16");
+    if (b)
+      ZENTORCH_CHECK(b->scalar_type() == c10::kFloat ||
+                         b->scalar_type() == c10::kBFloat16,
+                     op, ": int8 output bias must be float32 or bfloat16");
+  }
 
   if (rows == 0)
     return;
@@ -114,7 +137,12 @@ void zentorch_gated_layer_norm_out(
   p.norm_size = static_cast<uint64_t>(dim);
   p.epsilon = eps_f;
   p.src_dt = get_zendnnl_dtype(x);
-  p.dst_dt = p.src_dt;
+  p.dst_dt = quantize_int8 ? data_type_t::s8 : get_zendnnl_dtype(out);
+  if (quantize_int8) {
+    p.quantized_output.enabled = true;
+    p.quantized_output.scale = scales->data_ptr();
+    p.quantized_output.scale_dt = data_type_t::f32;
+  }
   p.use_scale = w.has_value();
   p.use_shift = b.has_value();
   if (w)
@@ -147,9 +175,9 @@ void zentorch_gated_layer_norm_out(
 STABLE_TORCH_LIBRARY_FRAGMENT(zentorch, m) {
   m.def("zentorch_gated_layer_norm.out(Tensor input, Tensor gate, Tensor? "
         "weight, Tensor? bias, float eps, bool silu_gate=False, bool "
-        "concat=False, *, str "
+        "concat=False, *, ScalarType? output_dtype=None, str "
         "zentorch_op_name='zentorch::zentorch_gated_layer_norm', "
-        "Tensor(a!) out) -> ()");
+        "Tensor(a!) out, Tensor(b!)? scales=None) -> ()");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(zentorch, CPU, m) {

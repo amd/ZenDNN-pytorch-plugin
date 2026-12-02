@@ -153,18 +153,24 @@ check_dynamic_quant_weight_scales(const torch::stable::Tensor &weight_scales,
 }
 
 // Dynamic-quantization linear op (DA8W8 / DA8W4).
+// `input_scales`, when set, means `input` is already per-token int8. The GEMM
+// uses those values and scales directly and does not quantize the activation.
+// That path writes bf16. A float activation keeps its own dtype.
 torch::stable::Tensor zentorch_dynamic_qlinear(
     const torch::stable::Tensor &input, const torch::stable::Tensor &weight,
     const torch::stable::Tensor &weight_scales,
-    const std::optional<torch::stable::Tensor> &bias, bool is_weight_prepacked,
-    std::string zentorch_op_name);
+    const std::optional<torch::stable::Tensor> &bias,
+    const std::optional<torch::stable::Tensor> &input_scales,
+    bool is_weight_prepacked, std::string zentorch_op_name);
 
 // Out variant: writes into the caller-provided `out` (last, kwarg-only per the
 // aten out convention) and returns nothing.
 void zentorch_dynamic_qlinear_out(
     const torch::stable::Tensor &input, const torch::stable::Tensor &weight,
     const torch::stable::Tensor &weight_scales,
-    const std::optional<torch::stable::Tensor> &bias, bool is_weight_prepacked,
-    std::string zentorch_op_name, torch::stable::Tensor &out);
+    const std::optional<torch::stable::Tensor> &bias,
+    const std::optional<torch::stable::Tensor> &input_scales,
+    bool is_weight_prepacked, std::string zentorch_op_name,
+    torch::stable::Tensor &out);
 
 } // namespace zentorch

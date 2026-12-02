@@ -30,10 +30,6 @@ int64_t expert_capacity_bytes(const torch::stable::Tensor &expert,
   return step > logical ? step : 0;
 }
 
-static bool has_tensor(const std::optional<torch::stable::Tensor> &opt) {
-  return opt.has_value() && opt->defined();
-}
-
 // Point a ZenDNN scale descriptor at `ws`, widening a 1D scale to {1, N}.
 template <typename ScaleDesc>
 static void set_scale_desc(ScaleDesc &q, const torch::stable::Tensor &ws) {
@@ -97,9 +93,9 @@ static void validate_weight_scales(
                  scales.size(), ") must be between num_ops (", num_ops,
                  ") and ", max_ops, " for quantized weights");
   for (int op_idx = 0; op_idx < static_cast<int>(scales.size()); ++op_idx) {
-    if (op_idx >= num_ops && !has_tensor(scales[op_idx]))
+    if (op_idx >= num_ops && !tensor_defined(scales[op_idx]))
       continue;
-    ZENTORCH_CHECK(has_tensor(scales[op_idx]),
+    ZENTORCH_CHECK(tensor_defined(scales[op_idx]),
                    "zentorch_group_matmul: ", param_name, "[", op_idx,
                    "] is required for a quantized weight");
     const auto &ws = *scales[op_idx];
@@ -125,7 +121,7 @@ static bool
 scale_is_given(const std::vector<std::optional<torch::stable::Tensor>> &scales,
                int op_idx, int num_active) {
   return op_idx < num_active || (static_cast<size_t>(op_idx) < scales.size() &&
-                                 has_tensor(scales[op_idx]));
+                                 tensor_defined(scales[op_idx]));
 }
 
 // DA8W4 and E2M1 need true per-group scales: 2D [G, N] with G > 1 (G == 1 is
@@ -268,7 +264,7 @@ static void validate_dtypes_and_shapes(
                    ref_dtype, ")");
 
     // Bias must be 1D with size matching N (weight rows) and matching dtype.
-    if (has_tensor(w13_bias[op_idx])) {
+    if (tensor_defined(w13_bias[op_idx])) {
       ZENTORCH_CHECK(w13_bias[op_idx]->dim() == 1,
                      "zentorch_group_matmul: w13_bias[", op_idx,
                      "] must be 1D");
@@ -355,7 +351,7 @@ static void validate_w2_params(
   const auto ref_dtype = inputs[0].scalar_type();
   const auto bias_dtype = ref_dtype == c10::kChar ? c10::kBFloat16 : ref_dtype;
 
-  ZENTORCH_CHECK(has_tensor(w2_weights[0]),
+  ZENTORCH_CHECK(tensor_defined(w2_weights[0]),
                  "zentorch_group_matmul: w2_weights[0] must not be None when "
                  "fused w2 is enabled");
   const auto w2_ref_dtype = w2_weights[0]->scalar_type();
@@ -390,7 +386,7 @@ static void validate_w2_params(
   // Validate every w2 weight (active + inactive prepack tail).
   for (int op_idx = 0; op_idx < num_total; ++op_idx) {
     // Each w2 weight must be a defined tensor (not None)
-    ZENTORCH_CHECK(has_tensor(w2_weights[op_idx]),
+    ZENTORCH_CHECK(tensor_defined(w2_weights[op_idx]),
                    "zentorch_group_matmul: w2_weights[", op_idx,
                    "] must not be None when fused w2 is enabled");
     // w2 receives the post-activation output: N/2 with gated act, N without.
@@ -429,7 +425,7 @@ static void validate_w2_params(
   // Validate active-only w2 biases.
   for (int op_idx = 0; op_idx < num_active; ++op_idx) {
     const int64_t K_out = w2_weights[op_idx]->size(0);
-    if (has_tensor(w2_bias[op_idx])) {
+    if (tensor_defined(w2_bias[op_idx])) {
       ZENTORCH_CHECK(
           w2_bias[op_idx]->dim() == 1 && w2_bias[op_idx]->size(0) == K_out &&
               w2_bias[op_idx]->scalar_type() == bias_dtype,
@@ -463,9 +459,9 @@ static bool
 validate_moe_params(const std::optional<torch::stable::Tensor> &topk_weights,
                     const std::optional<torch::stable::Tensor> &row_ptrs,
                     const std::optional<torch::stable::Tensor> &moe_output) {
-  const bool use_moe = has_tensor(topk_weights);
+  const bool use_moe = tensor_defined(topk_weights);
   if (use_moe) {
-    ZENTORCH_CHECK(has_tensor(row_ptrs) && has_tensor(moe_output),
+    ZENTORCH_CHECK(tensor_defined(row_ptrs) && tensor_defined(moe_output),
                    "zentorch_group_matmul: when topk_weights is provided, "
                    "row_ptrs and moe_output must also be provided");
   }
@@ -518,7 +514,7 @@ void zentorch_group_matmul_out_impl(
           : expert_capacity_bytes(w13_weights[0],
                                   static_cast<int64_t>(w13_weights.size()));
   const int64_t w2_expert_capacity_bytes =
-      (w2_weights.empty() || !has_tensor(w2_weights[0]))
+      (w2_weights.empty() || !tensor_defined(w2_weights[0]))
           ? 0
           : expert_capacity_bytes(*w2_weights[0],
                                   static_cast<int64_t>(w2_weights.size()));
@@ -560,7 +556,7 @@ void zentorch_group_matmul_out_impl(
                    "for each active expert");
     for (int op_idx = 0; op_idx < num_active; ++op_idx) {
       ZENTORCH_CHECK(
-          has_tensor(src_scales[op_idx]) &&
+          tensor_defined(src_scales[op_idx]) &&
               (src_scales[op_idx]->scalar_type() == c10::kFloat ||
                src_scales[op_idx]->scalar_type() == c10::kBFloat16) &&
               src_scales[op_idx]->dim() == 2 &&
@@ -652,7 +648,7 @@ void zentorch_group_matmul_out_impl(
       // the inactive tail's scales too; active experts get theirs below.
       if (has_e2m1_weights && op_idx >= num_active &&
           static_cast<size_t>(op_idx) < w13_scales.size() &&
-          has_tensor(w13_scales[op_idx])) {
+          tensor_defined(w13_scales[op_idx])) {
         set_scale_desc(params[op_idx].quant_params.wei_scale,
                        *w13_scales[op_idx]);
       }
@@ -673,7 +669,7 @@ void zentorch_group_matmul_out_impl(
     src_ptrs[op_idx] = input.data_ptr();
     lda_vec[op_idx] = input.stride(0);
 
-    const bool bias_defined = has_tensor(w13_bias[op_idx]);
+    const bool bias_defined = tensor_defined(w13_bias[op_idx]);
     if (bias_defined) {
       bias_ptrs[op_idx] = w13_bias[op_idx]->data_ptr();
     }
@@ -706,7 +702,7 @@ void zentorch_group_matmul_out_impl(
       zendnnl::lowoha::matmul::matmul_quantization_params_t qparams{};
 
       ZENTORCH_CHECK(static_cast<size_t>(op_idx) < w13_scales.size() &&
-                         has_tensor(w13_scales[op_idx]),
+                         tensor_defined(w13_scales[op_idx]),
                      "zentorch_group_matmul: weight_scales[", op_idx,
                      "] is required for a quantized weight");
       const auto &ws = *w13_scales[op_idx];
@@ -832,7 +828,7 @@ void zentorch_group_matmul_out_impl(
     }
 
     for (int op_idx = 0; op_idx < num_active; ++op_idx) {
-      if (has_tensor(w2_bias[op_idx])) {
+      if (tensor_defined(w2_bias[op_idx])) {
         if (fused_moe.bias_dt_down == data_type_t::none) {
           fused_moe.bias_dt_down = get_zendnnl_dtype(w2_bias[op_idx].value());
         }
@@ -840,7 +836,7 @@ void zentorch_group_matmul_out_impl(
       }
     }
     for (int op_idx = 0; op_idx < num_active; ++op_idx) {
-      if (has_tensor(w2_bias[op_idx])) {
+      if (tensor_defined(w2_bias[op_idx])) {
         fused_moe.bias_down[op_idx] = w2_bias[op_idx]->data_ptr();
       }
     }
@@ -857,7 +853,7 @@ void zentorch_group_matmul_out_impl(
           has_e2m1_weights ? std::min(n_given, num_total) : num_active;
       fused_moe.down_scale.resize(n_down_scales);
       for (int op_idx = 0; op_idx < n_down_scales; ++op_idx) {
-        if (has_tensor(w2_scales[op_idx])) {
+        if (tensor_defined(w2_scales[op_idx])) {
           set_scale_desc(fused_moe.down_scale[op_idx], *w2_scales[op_idx]);
         }
       }

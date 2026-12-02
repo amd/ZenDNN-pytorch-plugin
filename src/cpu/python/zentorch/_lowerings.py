@@ -2285,12 +2285,12 @@ def zentorch_woq_linear_add_add_lowering(
 #
 # Schema (see src/cpu/cpp/DynamicQLinear.cpp):
 #   zentorch_dynamic_qlinear(Tensor input, Tensor weight, Tensor weight_scales,
-#                            Tensor? bias=None, *, str zentorch_op_name)
+#                            Tensor? bias=None, *, Tensor? input_scales=None,
+#                            bool is_weight_prepacked=False, str zentorch_op_name)
 #                            -> Tensor
-#   zentorch_dynamic_qlinear.out(Tensor input, Tensor weight,
-#                                Tensor weight_scales, Tensor? bias=None, *,
-#                                str zentorch_op_name, Tensor(a!) out)
-#                                -> Tensor(a!)
+#   zentorch_dynamic_qlinear.out(..., Tensor(a!) out) -> ()
+# input_scales, when set, is a per-token scale for an int8 activation. That
+# path writes bf16. A float activation keeps its dtype.
 #
 # Weight is in original nn.Linear layout [N, K] (NOT a packed WOQ layout), so
 # out_features = weight.size(0).
@@ -2329,7 +2329,16 @@ class zentorch_DynamicQlinear(ExternKernelOut):
         super().codegen(wrapper)
 
     @classmethod
-    def create(cls, input, weight, weight_scales, bias, is_weight_prepacked, name):
+    def create(
+        cls,
+        input,
+        weight,
+        weight_scales,
+        bias,
+        input_scales,
+        is_weight_prepacked,
+        name,
+    ):
         # Pin storage contiguity for every tensor the kernel reads via raw
         # data_ptr() (it does not call .contiguous()). Logical layout is
         # unchanged; require_contiguous is a no-op when already contiguous.
@@ -2348,21 +2357,30 @@ class zentorch_DynamicQlinear(ExternKernelOut):
             bias = cls.require_contiguous(cls.realize_input(bias))
             inputs.append(bias)
 
+        kwargs = {
+            "is_weight_prepacked": is_weight_prepacked,
+            "zentorch_op_name": name,
+        }
+        out_dtype = input.get_dtype()
+        if input_scales is not None:
+            input_scales = cls.unwrap_storage_for_input(
+                cls.require_contiguous(cls.realize_input(input_scales))
+            )
+            kwargs["input_scales"] = input_scales
+            out_dtype = torch.bfloat16
+
         device = input.get_device()
         assert device is not None
 
         return zentorch_DynamicQlinear(
             layout=FixedLayout(
                 device=device,
-                dtype=input.get_dtype(),
+                dtype=out_dtype,
                 size=output_size,
             ),
             inputs=inputs,
             constant_args=(),
-            kwargs={
-                "is_weight_prepacked": is_weight_prepacked,
-                "zentorch_op_name": name,
-            },
+            kwargs=kwargs,
         )
 
     def apply_constraint(self):
@@ -2378,6 +2396,7 @@ def zentorch_dynamic_qlinear_lowering(
     weight: TensorBox,
     weight_scales: TensorBox,
     bias: TensorBox = None,
+    input_scales: TensorBox = None,
     is_weight_prepacked=False,
     zentorch_op_name="zentorch_dynamic_qlinear",
 ):
@@ -2390,6 +2409,7 @@ def zentorch_dynamic_qlinear_lowering(
             weight,
             weight_scales,
             bias,
+            input_scales,
             is_weight_prepacked,
             zentorch_op_name,
         )

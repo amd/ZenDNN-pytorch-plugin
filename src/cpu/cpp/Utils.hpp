@@ -10,11 +10,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include <cpuinfo.h>
 #include <torch/all.h>
+#include <torch/csrc/stable/tensor.h>
 
 #define ZENTORCH_CHECK(condition, ...) STD_TORCH_CHECK(condition, ##__VA_ARGS__)
 
@@ -39,6 +41,34 @@
 #endif
 
 namespace zentorch {
+
+// An optional tensor argument is present when the caller passed a defined
+// tensor.
+inline bool tensor_defined(const std::optional<torch::stable::Tensor> &t) {
+  return t.has_value() && t->defined();
+}
+
+// bfloat16, float16 and float32: the dtypes the normalization kernels accept.
+inline bool is_float_dtype(const torch::stable::Tensor &t) {
+  return t.scalar_type() == c10::kBFloat16 || t.scalar_type() == c10::kFloat ||
+         t.scalar_type() == c10::kHalf;
+}
+
+// Validates an optional 1-D affine parameter (weight or bias) of a
+// normalization op: size `dim`, a float dtype and contiguous, since the kernel
+// reads it through a raw pointer. Returns nullopt when absent.
+inline std::optional<torch::stable::Tensor>
+affine(const std::string &op, const std::optional<torch::stable::Tensor> &t,
+       int64_t dim, const char *name) {
+  if (!tensor_defined(t))
+    return std::nullopt;
+  ZENTORCH_CHECK(t->dim() == 1 && t->size(0) == dim, op, ": ", name,
+                 " must be a 1-D tensor of size ", dim);
+  ZENTORCH_CHECK(is_float_dtype(*t), op, ": ", name,
+                 " must be bfloat16, float16 or float32");
+  ZENTORCH_CHECK(t->is_contiguous(), op, ": ", name, " must be contiguous");
+  return t;
+}
 
 // zentorch:: Check if m/c supports AVX512/AVX256
 inline bool is_avx512_supported() {

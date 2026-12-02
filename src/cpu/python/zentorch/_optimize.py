@@ -27,6 +27,7 @@ from ._custom_op_replacement import (
 )
 from ._linear_gated_act_fusion import zentorch_linear_gated_act_fusion
 from ._prepack_pass import add_zentorch_weight_prepack_ops
+from ._gated_ln_int8_pass import handoff_gated_ln_int8
 from ._eltwise_unary_fusions import zentorch_eltwise_unary_fusions
 from ._eltwise_binary_fusions import zentorch_eltwise_binary_fusions
 from ._graph_preprocess_matcher import preprocess_graph_pass
@@ -139,6 +140,11 @@ def optimize(fx_graph):
     ):
         # replace zendnn ops with zendnn custom passes
         optimized_graph = add_zentorch_weight_prepack_ops(optimized_graph)
+
+    # After prepack, so the qlinear node already carries is_weight_prepacked.
+    # A gated or plain layer norm whose only user is that qlinear stores int8
+    # plus per-token scales instead of bf16.
+    optimized_graph = handoff_gated_ln_int8(optimized_graph)
 
     # Gate/up linear + gated activation fusion. Runs after the weight prepack
     # pass, so a frozen gate/up weight reaches the fused op prepacked, and

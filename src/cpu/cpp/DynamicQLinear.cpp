@@ -17,24 +17,54 @@ using namespace zendnnl::interface;
 
 namespace zentorch {
 
-// Dtype checks (input, weight_scales, bias) common to both modes. The
-// weight_scales and bias constraints are identical; only the input differs:
-// DA8W8 accepts bf16 or f32, DA8W4 is bf16-only (allow_fp32_input == false).
+// Result dtype. An int8 activation (input_scales set) writes bf16. A float
+// activation keeps its own dtype.
+static c10::ScalarType
+result_dtype_for_qlinear(const torch::stable::Tensor &input,
+                         bool has_input_scales) {
+  return has_input_scales ? c10::kBFloat16 : input.scalar_type();
+}
+
+// Dtype checks common to both modes. weight_scales and bias are the same in
+// every mode. A defined input_scales means the activation is already int8.
+// Otherwise DA8W8 accepts bf16 or f32 and DA8W4 is bf16-only
+// (allow_fp32_input == false).
 template <typename TensorT>
-static void check_valid_common_dtypes_for_qlinear(const TensorT &input,
-                                                  const TensorT &weight_scales,
-                                                  const TensorT &bias,
-                                                  bool allow_fp32_input,
-                                                  bool is_e2m1) {
+static void check_valid_common_dtypes_for_qlinear(
+    const TensorT &input, const TensorT &weight_scales, const TensorT &bias,
+    bool allow_fp32_input, bool is_e2m1, const TensorT &input_scales) {
   if (!zentorch_checks_enabled())
     return;
 
-  const bool is_input_bf16 = (input.scalar_type() == c10::kBFloat16);
-  const bool is_input_fp32 = (input.scalar_type() == c10::kFloat);
-  ZENTORCH_CHECK(is_input_bf16 || (allow_fp32_input && is_input_fp32),
-                 "zentorch_dynamic_qlinear: input must be ",
-                 allow_fp32_input ? "bfloat16 or float32" : "bfloat16",
-                 ", got ", input.scalar_type());
+  if (input_scales.defined()) {
+    ZENTORCH_CHECK(input.scalar_type() == c10::kChar,
+                   "zentorch_dynamic_qlinear: input_scales requires an int8 "
+                   "input, got ",
+                   input.scalar_type());
+    ZENTORCH_CHECK(input_scales.is_contiguous(),
+                   "zentorch_dynamic_qlinear: input_scales must be contiguous");
+    ZENTORCH_CHECK(input_scales.scalar_type() == c10::kFloat,
+                   "zentorch_dynamic_qlinear: input_scales must be float32, "
+                   "got ",
+                   input_scales.scalar_type());
+    ZENTORCH_CHECK(input_scales.numel() == input.size(0),
+                   "zentorch_dynamic_qlinear: input_scales must have one value "
+                   "per row (",
+                   input.size(0), "), got ", input_scales.numel());
+    // AOCL-DLP rejects f32 source scales paired with bf16 weight scales.
+    ZENTORCH_CHECK(input_scales.scalar_type() == weight_scales.scalar_type(),
+                   "zentorch_dynamic_qlinear: input_scales dtype must match "
+                   "weight_scales, got input_scales ",
+                   input_scales.scalar_type(), " and weight_scales ",
+                   weight_scales.scalar_type());
+  } else {
+    const bool is_input_bf16 = (input.scalar_type() == c10::kBFloat16);
+    const bool is_input_fp32 = (input.scalar_type() == c10::kFloat);
+    ZENTORCH_CHECK(is_input_bf16 || (allow_fp32_input && is_input_fp32),
+                   "zentorch_dynamic_qlinear: input must be ",
+                   allow_fp32_input ? "bfloat16 or float32" : "bfloat16",
+                   ", got ", input.scalar_type());
+  }
 
   check_dynamic_quant_weight_scales(weight_scales, "zentorch_dynamic_qlinear",
                                     is_e2m1);
@@ -52,7 +82,8 @@ static void check_valid_common_dtypes_for_qlinear(const TensorT &input,
 static void zentorch_dynamic_qlinear_impl(
     const torch::stable::Tensor &input_2d, const torch::stable::Tensor &weight,
     const torch::stable::Tensor &bias, torch::stable::Tensor &result_2d,
-    const torch::stable::Tensor &weight_scales, bool is_da8w4, bool is_e2m1,
+    const torch::stable::Tensor &weight_scales,
+    const torch::stable::Tensor &input_scales, bool is_da8w4, bool is_e2m1,
     const bool is_weight_prepacked, const std::string &zentorch_op_name) {
 
   ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
@@ -77,8 +108,12 @@ static void zentorch_dynamic_qlinear_impl(
   // Weight is [N, K-dim]; N = size(0) for all modes.
   const int64_t N = weight.size(0);
 
+  // A caller-supplied per-token scale means the activation is already s8.
+  // The GEMM uses those values; it does not quantize again.
+  const bool static_src = input_scales.defined();
   zendnnl::lowoha::matmul::matmul_params params;
-  params.dtypes.src = get_zendnnl_dtype(input_2d);
+  params.dtypes.src =
+      static_src ? data_type_t::s8 : get_zendnnl_dtype(input_2d);
   params.dtypes.dst = get_zendnnl_dtype(result_2d);
   params.dtypes.bias =
       bias.defined() ? get_zendnnl_dtype(bias) : data_type_t::none;
@@ -91,6 +126,10 @@ static void zentorch_dynamic_qlinear_impl(
   }
 
   set_dynamic_quant_params(params, weight_scales, M, N, is_da8w4, is_e2m1);
+  if (static_src) {
+    params.dynamic_quant = false;
+    params.quant_params.src_scale.buff = input_scales.data_ptr();
+  }
 
   zendnnl::lowoha::matmul::matmul_batch_params_t batch_params;
 
@@ -144,13 +183,12 @@ static void check_e2m1_qlinear(const torch::stable::Tensor &input,
 
 // Shared by the functional and out variants; assumes valid dims (see
 // check_valid_dims_for_qlinear) and writes into the pre-shaped `result`.
-static void dispatch_dynamic_qlinear(const torch::stable::Tensor &input,
-                                     const torch::stable::Tensor &weight,
-                                     const torch::stable::Tensor &weight_scales,
-                                     const torch::stable::Tensor &bias_t,
-                                     torch::stable::Tensor &result,
-                                     const bool is_weight_prepacked,
-                                     const std::string &zentorch_op_name) {
+static void dispatch_dynamic_qlinear(
+    const torch::stable::Tensor &input, const torch::stable::Tensor &weight,
+    const torch::stable::Tensor &weight_scales,
+    const torch::stable::Tensor &bias_t,
+    const torch::stable::Tensor &input_scales_t, torch::stable::Tensor &result,
+    const bool is_weight_prepacked, const std::string &zentorch_op_name) {
   auto input_2d = get_2d_view(get_contiguous_view(input));
 
   // E2M1 shares the packed-s4 path; ZenDNN reads it as f4_e2m1 with E8M0
@@ -160,12 +198,13 @@ static void dispatch_dynamic_qlinear(const torch::stable::Tensor &input,
     check_e2m1_qlinear(input, weight, weight_scales);
   }
   // Infers the mode and validates the weight dtype/shape in one step; a uint8
-  // weight returns early, so E2M1 stays its own regime.
+  // weight returns early, so E2M1 stays its own regime. An int8 activation
+  // with input_scales skips the float-input check inside the dtype check below.
   const bool is_da8w4 = check_weight_and_infer_is_da8w4(input, weight);
 
   check_valid_common_dtypes_for_qlinear(
-      input, weight_scales, bias_t,
-      /*allow_fp32_input=*/!(is_da8w4 || is_e2m1), is_e2m1);
+      input_2d, weight_scales, bias_t,
+      /*allow_fp32_input=*/!(is_da8w4 || is_e2m1), is_e2m1, input_scales_t);
 
   // The impl reads weight / weight_scales / bias through raw data_ptr() with
   // hardcoded leading dims (weight ldb = K), so they MUST be contiguous. These
@@ -207,21 +246,24 @@ static void dispatch_dynamic_qlinear(const torch::stable::Tensor &input,
 
   auto result_2d = get_2d_view(result);
   zentorch_dynamic_qlinear_impl(input_2d, weight, bias_t, result_2d,
-                                weight_scales, is_da8w4, is_e2m1,
-                                is_weight_prepacked, zentorch_op_name);
+                                weight_scales, input_scales_t, is_da8w4,
+                                is_e2m1, is_weight_prepacked, zentorch_op_name);
 }
 
 torch::stable::Tensor zentorch_dynamic_qlinear(
     const torch::stable::Tensor &input, const torch::stable::Tensor &weight,
     const torch::stable::Tensor &weight_scales,
-    const std::optional<torch::stable::Tensor> &bias, bool is_weight_prepacked,
-    std::string zentorch_op_name) {
+    const std::optional<torch::stable::Tensor> &bias,
+    const std::optional<torch::stable::Tensor> &input_scales,
+    bool is_weight_prepacked, std::string zentorch_op_name) {
   ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
                      << "Executing function: " << __FUNCTION__;
 
   static const torch::stable::Tensor kUndefinedTensor;
   const torch::stable::Tensor &bias_t =
       bias.has_value() ? *bias : kUndefinedTensor;
+  const torch::stable::Tensor &input_scales_t =
+      input_scales.has_value() ? *input_scales : kUndefinedTensor;
 
   check_valid_dims_for_qlinear(input, weight);
 
@@ -230,24 +272,30 @@ torch::stable::Tensor zentorch_dynamic_qlinear(
   auto output_sz =
       std::vector<int64_t>(input.sizes().begin(), input.sizes().end());
   output_sz.back() = weight.size(0);
-  auto result = torch::stable::new_empty(input, output_sz);
+  const auto result_dtype =
+      result_dtype_for_qlinear(input, input_scales_t.defined());
+  auto result = torch::stable::new_empty(input, output_sz, result_dtype);
 
-  dispatch_dynamic_qlinear(input, weight, weight_scales, bias_t, result,
-                           is_weight_prepacked, zentorch_op_name);
+  dispatch_dynamic_qlinear(input, weight, weight_scales, bias_t, input_scales_t,
+                           result, is_weight_prepacked, zentorch_op_name);
   return result;
 }
 
 void zentorch_dynamic_qlinear_out(
     const torch::stable::Tensor &input, const torch::stable::Tensor &weight,
     const torch::stable::Tensor &weight_scales,
-    const std::optional<torch::stable::Tensor> &bias, bool is_weight_prepacked,
-    std::string zentorch_op_name, torch::stable::Tensor &out) {
+    const std::optional<torch::stable::Tensor> &bias,
+    const std::optional<torch::stable::Tensor> &input_scales,
+    bool is_weight_prepacked, std::string zentorch_op_name,
+    torch::stable::Tensor &out) {
   ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
                      << "Executing function: " << __FUNCTION__;
 
   static const torch::stable::Tensor kUndefinedTensor;
   const torch::stable::Tensor &bias_t =
       bias.has_value() ? *bias : kUndefinedTensor;
+  const torch::stable::Tensor &input_scales_t =
+      input_scales.has_value() ? *input_scales : kUndefinedTensor;
 
   check_valid_dims_for_qlinear(input, weight);
 
@@ -255,10 +303,11 @@ void zentorch_dynamic_qlinear_out(
     auto output_sz =
         std::vector<int64_t>(input.sizes().begin(), input.sizes().end());
     output_sz.back() = weight.size(0);
-    ZENTORCH_CHECK(out.scalar_type() == input.scalar_type(),
+    const auto expected_dtype =
+        result_dtype_for_qlinear(input, input_scales_t.defined());
+    ZENTORCH_CHECK(out.scalar_type() == expected_dtype,
                    "zentorch_dynamic_qlinear.out: out dtype (",
-                   out.scalar_type(), ") must match input dtype (",
-                   input.scalar_type(), ")");
+                   out.scalar_type(), ") must be ", expected_dtype);
     ZENTORCH_CHECK(
         out.sizes().equals(output_sz),
         "zentorch_dynamic_qlinear.out: out shape must be [*, N] with "
@@ -267,19 +316,19 @@ void zentorch_dynamic_qlinear_out(
                    "zentorch_dynamic_qlinear.out: out must be contiguous");
   }
 
-  dispatch_dynamic_qlinear(input, weight, weight_scales, bias_t, out,
-                           is_weight_prepacked, zentorch_op_name);
+  dispatch_dynamic_qlinear(input, weight, weight_scales, bias_t, input_scales_t,
+                           out, is_weight_prepacked, zentorch_op_name);
 }
 
 STABLE_TORCH_LIBRARY_FRAGMENT(zentorch, m) {
   m.def("zentorch_dynamic_qlinear(Tensor input, Tensor weight, "
         "Tensor weight_scales, Tensor? bias=None, *, "
-        "bool is_weight_prepacked=False, "
+        "Tensor? input_scales=None, bool is_weight_prepacked=False, "
         "str zentorch_op_name="
         "'zentorch::zentorch_dynamic_qlinear') -> Tensor");
   m.def("zentorch_dynamic_qlinear.out(Tensor input, Tensor weight, "
         "Tensor weight_scales, Tensor? bias=None, *, "
-        "bool is_weight_prepacked=False, "
+        "Tensor? input_scales=None, bool is_weight_prepacked=False, "
         "str zentorch_op_name='zentorch::zentorch_dynamic_qlinear.out', "
         "Tensor(a!) out) -> ()");
 }

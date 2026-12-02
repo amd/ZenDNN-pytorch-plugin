@@ -598,8 +598,24 @@ def meta_zentorch_gated_layer_norm_out(
     eps,
     silu_gate=False,
     concat=False,
+    output_dtype=None,
     zentorch_op_name="zentorch::zentorch_gated_layer_norm",
     out=None,
+    scales=None,
+):
+    return
+
+
+@register_meta("zentorch_layer_norm", "out")
+def meta_zentorch_layer_norm_out(
+    input,
+    weight,
+    bias,
+    eps,
+    output_dtype=None,
+    zentorch_op_name="zentorch::zentorch_layer_norm",
+    out=None,
+    scales=None,
 ):
     return
 
@@ -1045,14 +1061,17 @@ def meta_zentorch_dynamic_qlinear(
     weight,
     weight_scales,
     bias=None,
+    input_scales=None,
     is_weight_prepacked=False,
     zentorch_op_name="zentorch::zentorch_dynamic_qlinear",
 ):
     # Output channel count N is weight.size(0) for the s8 [N, K] (DA8W8) and
     # packed-s4 [N, K/2] int8 / [N, K/8] int32 (DA8W4) weight layouts.
+    # An int8 activation writes bf16. A float activation keeps its dtype.
     out_dim = list(input.size())
     out_dim[-1] = weight.size(0)
-    return input.new_empty(out_dim)
+    dtype = torch.bfloat16 if input_scales is not None else input.dtype
+    return input.new_empty(out_dim, dtype=dtype)
 
 
 @register_meta("zentorch_dynamic_qlinear", "out")
@@ -1061,6 +1080,7 @@ def meta_zentorch_dynamic_qlinear_out(
     weight,
     weight_scales,
     bias=None,
+    input_scales=None,
     is_weight_prepacked=False,
     zentorch_op_name="zentorch::zentorch_dynamic_qlinear.out",
     out=None,
@@ -1462,3 +1482,4 @@ for _gdn_op in (
 make_fallback(torch.ops.zentorch.zentorch_hstu_mha.out)
 make_fallback(torch.ops.zentorch.zentorch_delta_hstu_mha.out)
 make_fallback(torch.ops.zentorch.zentorch_gated_layer_norm.out)
+make_fallback(torch.ops.zentorch.zentorch_layer_norm.out)

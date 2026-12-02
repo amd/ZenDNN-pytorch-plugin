@@ -27,6 +27,25 @@ def gated_layer_norm(x, u, weight, bias, eps, silu_gate=False, concat=False):
     return out
 
 
+def gated_layer_norm_int8(x, u, weight, bias, eps, silu_gate=False, concat=False):
+    cols = x.shape[-1] * (3 if concat else 1)
+    out = torch.empty(x.shape[0], cols, dtype=torch.int8)
+    scales = torch.empty(x.shape[0], dtype=torch.float32)
+    torch.ops.zentorch.zentorch_gated_layer_norm.out(
+        x,
+        u,
+        weight,
+        bias,
+        eps,
+        silu_gate=silu_gate,
+        concat=concat,
+        output_dtype=torch.int8,
+        out=out,
+        scales=scales,
+    )
+    return out, scales
+
+
 def norm_mul(x, u, weight, bias, eps, silu_u, concat_ux):
     """`pytorch_norm_mul_dropout` of generative-recommenders at inference."""
     dtype = x.dtype
@@ -203,6 +222,60 @@ class Test_Gated_Layer_Norm(Zentorch_TestCase):
         for name, buf in cases.items():
             with self.subTest(name), self.assertRaises(RuntimeError):
                 op(x, x, None, None, 1e-6, concat=True, out=buf)
+
+    def test_int8_output_matches_fp32_reference(self):
+        # Scale and int8 come from the fp32 row: scale = max(absmax, 1e-10) / 127.
+        # The tolerance is not the scale the kernel wrote.
+        torch.manual_seed(7)
+        rows, dim = 13, 64
+        x = torch.randn(rows, dim, dtype=torch.bfloat16)
+        u = torch.randn(rows, 4 * dim, dtype=torch.bfloat16)[:, :dim]
+        weight = torch.randn(dim, dtype=torch.bfloat16)
+        bias = torch.randn(dim, dtype=torch.bfloat16)
+        for silu, concat in ((True, True), (False, False), (True, False)):
+            with self.subTest(silu=silu, concat=concat):
+                fp32_row = norm_mul(
+                    x.float(),
+                    u.float(),
+                    weight.float(),
+                    bias.float(),
+                    1e-6,
+                    silu,
+                    concat,
+                )
+                absmax = fp32_row.abs().amax(dim=-1).clamp_min(1e-10)
+                expected_scale = (absmax / 127).clamp_min(1e-10)
+                quantized, scales = gated_layer_norm_int8(
+                    x, u, weight, bias, 1e-6, silu_gate=silu, concat=concat
+                )
+                # Fast silu and bf16 layer-norm move absmax slightly.
+                scale_atol = 2e-4 if silu else 1e-5
+                torch.testing.assert_close(
+                    scales, expected_scale, atol=scale_atol, rtol=1e-3
+                )
+                expected_q = torch.round(
+                    fp32_row / expected_scale.unsqueeze(1)
+                ).clamp(-128, 127)
+                q_atol = 2 if silu else 1
+                torch.testing.assert_close(
+                    quantized.float(), expected_q, atol=q_atol, rtol=0
+                )
+
+    def test_int8_output_rejects_float16(self):
+        x = torch.randn(4, 32, dtype=torch.float16)
+        out = torch.empty(4, 32, dtype=torch.int8)
+        scales = torch.empty(4, dtype=torch.float32)
+        with self.assertRaises(RuntimeError):
+            torch.ops.zentorch.zentorch_gated_layer_norm.out(
+                x,
+                x,
+                None,
+                None,
+                1e-6,
+                output_dtype=torch.int8,
+                out=out,
+                scales=scales,
+            )
 
     def test_no_backward(self):
         x = torch.randn(4, 64, requires_grad=True)

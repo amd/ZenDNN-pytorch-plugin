@@ -4,10 +4,12 @@
 # ******************************************************************************
 
 import functools
+import os
 from typing import Any, Callable, Optional
 
 import torch
 from ._utils import counters, is_valid_fp16
+from ._layer_norm_replacement import register_layer_norm_patterns
 from torch._inductor import config
 from torch._inductor.pattern_matcher import (
     Arg,
@@ -374,9 +376,9 @@ def intx_weight_only_linear_replacement_per_channel_no_bias(
         # weight tensor, weight_scales need to be reshaped from 3D to 2D and transposed.
         # scales need to be in contiguous memory format.
         # Repack and transpose weight: [N, K/8] -> [K/8, N]
-        packed_weight = zentorch.zentorch_woq_repack_weight(
-            weight_tensor
-        ).transpose(0, 1)
+        packed_weight = zentorch.zentorch_woq_repack_weight(weight_tensor).transpose(
+            0, 1
+        )
         weight_scales = weight_scales.transpose(0, 1).contiguous()
         counters["zentorch"]["zentorch_woq_linear"] += 1
         return zentorch.zentorch_woq_linear(
@@ -455,9 +457,9 @@ def intx_weight_only_linear_replacement_per_channel_with_bias(
         # weight tensor, weight_scales need to be reshaped from 3D to 2D and transposed.
         # scales need to be in contiguous memory format.
         # Repack and transpose weight: [N, K/8] -> [K/8, N]
-        packed_weight = zentorch.zentorch_woq_repack_weight(
-            weight_tensor
-        ).transpose(0, 1)
+        packed_weight = zentorch.zentorch_woq_repack_weight(weight_tensor).transpose(
+            0, 1
+        )
         weight_scales = weight_scales.transpose(0, 1).contiguous()
         counters["zentorch"]["zentorch_woq_linear"] += 1
         return zentorch.zentorch_woq_linear(
@@ -705,10 +707,8 @@ def int4_opaque_tensor_linear_replacement(
         groupsize: Any,
         scale_and_zero: Any,
     ) -> torch.Tensor:
-        repacked_weight = (
-            zentorch.zentorch_woq_repack_from_int4pack(
-                packed_weight,
-            )
+        repacked_weight = zentorch.zentorch_woq_repack_from_int4pack(
+            packed_weight,
         )
         # scale_and_zero is 3D (K/group_size, N, 2) — select on dim 2 to get 2D (K/group_size, N).
         # No transpose needed: already in (K/group_size, N) layout expected by zentorch_woq_linear.
@@ -773,10 +773,8 @@ def int4_opaque_tensor_linear_add_bias_replacement(
         scale_and_zero: Any,
         bias_tensor: Any,
     ) -> torch.Tensor:
-        repacked_weight = (
-            zentorch.zentorch_woq_repack_from_int4pack(
-                packed_weight,
-            )
+        repacked_weight = zentorch.zentorch_woq_repack_from_int4pack(
+            packed_weight,
         )
         # scale_and_zero is 3D (K/group_size, N, 2) — select on dim 2 to get 2D (K/group_size, N).
         scale = scale_and_zero.select(2, 0).contiguous()
@@ -797,6 +795,12 @@ def int4_opaque_tensor_linear_add_bias_replacement(
         repl,
         [input_tensor, packed_weight, groupsize, scale_and_zero, bias_tensor],
     )
+
+
+# Decomposed LayerNorm -> zentorch_layer_norm.out, only when the result
+# is the activation of zentorch_dynamic_qlinear.
+if os.environ.get("ZENTORCH_LAYER_NORM", "1") == "1":
+    register_layer_norm_patterns(pass_pattern)
 
 
 def replace_with_zentorch_ops_new(fx_graph: Graph) -> Graph:
