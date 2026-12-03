@@ -7,6 +7,7 @@
 #include "Ops.hpp"
 #include "Utils.hpp"
 
+#include <c10/util/StringUtil.h>
 #include <torch/csrc/stable/library.h>
 #include <torch/csrc/stable/ops.h>
 
@@ -21,7 +22,13 @@ inline void zentorch_linear_impl(
     const std::vector<std::string_view> &post_op_ids,
     const std::vector<torch::stable::Tensor> &post_op_buffers,
     const bool is_weight_prepacked, std::string zentorch_op_name) {
-  const auto input_2d = get_2d_view(get_contiguous_view(input));
+  if (zentorch_checks_enabled()) {
+    ZENTORCH_CHECK(is_contiguous_by_strides(input), zentorch_op_name,
+                   ": input must be contiguous, got sizes [",
+                   c10::Join(", ", input.sizes()), "] and strides [",
+                   c10::Join(", ", input.strides()), "]");
+  }
+  const auto input_2d = get_2d_view(input);
 
   auto result_2d = get_2d_view(result);
   const bool bias_defined = bias.has_value() && bias->defined();

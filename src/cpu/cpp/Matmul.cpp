@@ -370,20 +370,25 @@ torch::stable::Tensor zentorch_baddbmm(const torch::stable::Tensor &self,
     return mul_scalar(self, beta_float);
   }
 
-  // TODO
-  // Some scenarios necessitate the creation of tensors in a strided fashion on
-  // the python side of the plugin. These types of tensors are currently not
-  // added in the ZenDNN(L). So, before calling the kernel from the ZenDNN(L)
-  // library, we are converting the strided tensors into contiguous tensors
-  // using the "get_contiguous_view" utility function. As soon as the library
-  // supports these strided tensors, the usage of this utility function will
-  // be removed.
-  const torch::stable::Tensor self_ = get_contiguous_view(self);
-  const torch::stable::Tensor batch1_ = get_contiguous_view(batch1);
-  const torch::stable::Tensor batch2_ = get_contiguous_view(batch2);
+  // self, batch1 and batch2 are not copied here; the compiled path makes them
+  // contiguous through the layout constraint of this op (_meta_registrations).
+  // self reaches zentorch_addmm per batch, which still normalizes its add
+  // input.
+  if (zentorch_checks_enabled()) {
+    const auto check_contiguous = [&](const torch::stable::Tensor &tensor,
+                                      std::string_view name) {
+      ZENTORCH_CHECK(is_contiguous_by_strides(tensor), zentorch_op_name, ": ",
+                     name, " must be contiguous, got sizes [",
+                     c10::Join(", ", tensor.sizes()), "] and strides [",
+                     c10::Join(", ", tensor.strides()), "]");
+    };
+    check_contiguous(self, "self");
+    check_contiguous(batch1, "batch1");
+    check_contiguous(batch2, "batch2");
+  }
 
   torch::stable::Tensor result =
-      create_linear_and_matmul_output_tensor(batch1_, batch2_);
+      create_linear_and_matmul_output_tensor(batch1, batch2);
 
   // TODO
   // Currently there is no kernel that supports 3-d bias addition with 3d
@@ -394,9 +399,9 @@ torch::stable::Tensor zentorch_baddbmm(const torch::stable::Tensor &self,
   for (int idx = 0; idx < batch_count; ++idx) {
     torch::stable::Tensor result_slice = torch::stable::select(result, 0, idx);
     torch::stable::copy_(result_slice,
-                         zentorch_addmm(torch::stable::select(self_, 0, idx),
-                                        torch::stable::select(batch1_, 0, idx),
-                                        torch::stable::select(batch2_, 0, idx),
+                         zentorch_addmm(torch::stable::select(self, 0, idx),
+                                        torch::stable::select(batch1, 0, idx),
+                                        torch::stable::select(batch2, 0, idx),
                                         beta, alpha, zentorch_op_name));
   }
 

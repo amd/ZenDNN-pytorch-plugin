@@ -233,10 +233,6 @@ class Test_Linear_Unary(MMTestCase):
 # A square weight has the same shape as its transpose, so only the values show
 # whether input @ weight^T was computed. Hypothesis draws dtype, m and k; each
 # test builds a k x k weight from the generated k.
-def square_weight_params():
-    return MMTestCase.hypothesis_params_mm_itr(
-        dtype_list=supported_dtypes, kRange=K_RANGE
-    )
 
 
 @unittest.skipIf(not has_zentorch, "ZENTORCH is not installed")
@@ -281,7 +277,9 @@ class Test_Linear_Square_Weight(MMTestCase):
                     ref,
                 )
 
-    @square_weight_params()
+    @MMTestCase.hypothesis_params_mm_itr(
+        dtype_list=supported_dtypes, kRange=K_RANGE
+    )
     @unittest.skipIf(skip_test_pt_2_0, "Skipping test due to PT2.0 instability")
     def test_linear_unary_square_weight(self):
         reset_dynamo()
@@ -294,7 +292,9 @@ class Test_Linear_Square_Weight(MMTestCase):
                     out.float(), torch.relu(ref), **self.tolerances(dtype)
                 )
 
-    @square_weight_params()
+    @MMTestCase.hypothesis_params_mm_itr(
+        dtype_list=supported_dtypes, kRange=K_RANGE
+    )
     @unittest.skipIf(skip_test_pt_2_0, "Skipping test due to PT2.0 instability")
     def test_linear_unary_out_square_weight(self):
         reset_dynamo()
@@ -306,7 +306,9 @@ class Test_Linear_Square_Weight(MMTestCase):
                 )
                 self.assertEqual(out.float(), ref, **self.tolerances(dtype))
 
-    @square_weight_params()
+    @MMTestCase.hypothesis_params_mm_itr(
+        dtype_list=supported_dtypes, kRange=K_RANGE
+    )
     @unittest.skipIf(skip_test_pt_2_0, "Skipping test due to PT2.0 instability")
     def test_linear_unary_binary_square_weight(self):
         reset_dynamo()
@@ -328,7 +330,9 @@ class Test_Linear_Square_Weight(MMTestCase):
                     **self.tolerances(dtype),
                 )
 
-    @square_weight_params()
+    @MMTestCase.hypothesis_params_mm_itr(
+        dtype_list=supported_dtypes, kRange=K_RANGE
+    )
     @unittest.skipIf(skip_test_pt_2_0, "Skipping test due to PT2.0 instability")
     def test_linear_binary_binary_square_weight(self):
         reset_dynamo()
@@ -351,7 +355,9 @@ class Test_Linear_Square_Weight(MMTestCase):
                     **self.tolerances(dtype),
                 )
 
-    @square_weight_params()
+    @MMTestCase.hypothesis_params_mm_itr(
+        dtype_list=supported_dtypes, kRange=K_RANGE
+    )
     @unittest.skipIf(skip_test_pt_2_0, "Skipping test due to PT2.0 instability")
     def test_mm_square_weight(self):
         # The same square tensor is multiplied untransposed by mm and addmm.

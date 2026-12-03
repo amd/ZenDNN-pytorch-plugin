@@ -992,8 +992,8 @@ class _zentorch_QlinearOutBase(ExternKernelAlloc):
         output_scales,
         output_zero_points,
     ):
-        # Pin contiguity on `input` so the kernel takes its `input.view()`
-        # fast-path instead of falling into `input.contiguous().view()`.
+        # The kernel reads `input` with its own strides and does not copy it,
+        # so it must be contiguous.
         # `out` comes from upstream `torch.empty(...)` and is already
         # contiguous; enforcing it via require_contiguous would interfere
         # with mark_buffer_mutated tracking.
@@ -1797,8 +1797,8 @@ def _make_woq_linear_unary_class(class_name, op_overload, cpp_kernel_name):
 
         @classmethod
         def create(cls, input, weight, weight_scales, weight_zero_points, bias, name):
-            # Enforce contiguous activations at the IR level so the kernel's
-            # get_contiguous_view becomes a no-op. weight is in WOQ packed
+            # The kernel does not copy the activation, so it must be
+            # contiguous at the IR level. weight is in WOQ packed
             # int32 layout and must NOT be touched.
             input = cls.require_contiguous(cls.realize_input(input))
             weight.realize()
@@ -1909,8 +1909,8 @@ class zentorch_WoqLinearAdd(ExternKernelOut):
     def create(
         cls, input, weight, weight_scales, weight_zero_points, add_input, bias, name
     ):
-        # Enforce contiguous activations + post-op buffers at the IR level
-        # so the kernel's get_contiguous_view becomes a no-op.
+        # The kernel does not copy the activation, so it must be contiguous
+        # at the IR level; the post-op buffers are made contiguous as well.
         input = cls.require_contiguous(cls.realize_input(input))
         weight.realize()
         weight_scales.realize()
@@ -2003,8 +2003,8 @@ def _make_woq_linear_binary_binary_class(class_name, op_overload, cpp_kernel_nam
             bias,
             name,
         ):
-            # Enforce contiguous activations + post-op buffers at the IR level
-            # so the kernel's get_contiguous_view becomes a no-op.
+            # The kernel does not copy the activation, so it must be contiguous
+            # at the IR level; the post-op buffers are made contiguous as well.
             input = cls.require_contiguous(cls.realize_input(input))
             weight.realize()
             weight_scales.realize()

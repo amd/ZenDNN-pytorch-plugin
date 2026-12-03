@@ -27,9 +27,8 @@ quantize_to_int8(const torch::stable::Tensor &input,
                  const data_type_t src_dtype) {
   const c10::ScalarType q_dtype =
       input_zero_points_defined ? c10::kByte : c10::kChar;
-  const auto input_contiguous = get_contiguous_view(input);
-  torch::stable::Tensor q_input = torch::stable::new_empty(
-      input_contiguous, input_contiguous.sizes(), q_dtype);
+  torch::stable::Tensor q_input =
+      torch::stable::new_empty(input, input.sizes(), q_dtype);
 
   zendnnl::lowoha::reorder::reorder_params_t params;
   params.src_dtype = src_dtype;
@@ -40,16 +39,16 @@ quantize_to_int8(const torch::stable::Tensor &input,
     return std::vector<long int>(arr.begin(), arr.end());
   };
 
-  params.src_shape = to_long_vector(input_contiguous.sizes());
+  params.src_shape = to_long_vector(input.sizes());
   params.dst_shape = to_long_vector(q_input.sizes());
-  params.src_strides = to_long_vector(input_contiguous.strides());
+  params.src_strides = to_long_vector(input.strides());
   params.dst_strides = to_long_vector(q_input.strides());
 
   params.quant_params.scale.buff = input_scales.data_ptr();
   params.quant_params.scale.dt = data_type_t::f32;
 
   // Per-tensor quantization: all dims are 1
-  const auto _dims = std::vector<int64_t>(input_contiguous.dim(), 1);
+  const auto _dims = std::vector<int64_t>(input.dim(), 1);
 
   // This is purely for per-tensor quantization.
   // Will update this once we support per-channel quantization.
@@ -63,12 +62,11 @@ quantize_to_int8(const torch::stable::Tensor &input,
   params.quant_params.zero_point.dims = _dims;
 
   status_t reorder_operator_status = zendnnl::lowoha::reorder::reorder_direct(
-      input_contiguous.data_ptr(), q_input.data_ptr(), params);
+      input.data_ptr(), q_input.data_ptr(), params);
   ZENTORCH_CHECK(reorder_operator_status == status_t::success,
                  "input to int8 quantization reorder failed for input tensor "
                  "with shape [",
-                 c10::Join(", ", input_contiguous.sizes()),
-                 "] and numel=", input_contiguous.numel());
+                 c10::Join(", ", input.sizes()), "] and numel=", input.numel());
 
   return q_input;
 }
@@ -412,7 +410,13 @@ void zentorch_qlinear_out_unary(
                  "AVX512 instructions.");
 
   // `input` is viewed as 2d for matmul computation.
-  auto input_2d_view = get_2d_view(get_contiguous_view(input));
+  if (zentorch_checks_enabled()) {
+    ZENTORCH_CHECK(is_contiguous_by_strides(input), zentorch_op_name,
+                   ": input must be contiguous, got sizes [",
+                   c10::Join(", ", input.sizes()), "] and strides [",
+                   c10::Join(", ", input.strides()), "]");
+  }
+  auto input_2d_view = get_2d_view(input);
 
   // `result` is viewed as 2d for matmul computation.
   auto result_2d_view = get_2d_view(result);
@@ -493,7 +497,13 @@ inline torch::stable::Tensor zentorch_qlinear_binary_binary(
                  "AVX512 instructions.");
 
   // `input` is viewed as 2d for matmul computation.
-  auto input_2d_view = get_2d_view(get_contiguous_view(input));
+  if (zentorch_checks_enabled()) {
+    ZENTORCH_CHECK(is_contiguous_by_strides(input), zentorch_op_name,
+                   ": input must be contiguous, got sizes [",
+                   c10::Join(", ", input.sizes()), "] and strides [",
+                   c10::Join(", ", input.strides()), "]");
+  }
+  auto input_2d_view = get_2d_view(input);
 
   auto binary1_input_2d_view = get_2d_view(get_contiguous_view(binary1_input));
   auto binary2_input_2d_view = get_2d_view(get_contiguous_view(binary2_input));

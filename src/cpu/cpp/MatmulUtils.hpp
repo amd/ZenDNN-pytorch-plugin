@@ -96,6 +96,28 @@ get_contiguous_view(const torch::stable::Tensor &tensor) {
   return torch::stable::view(tensor, size_vec);
 }
 
+// True if the tensor is contiguous (row-major, no gaps, no broadcast), decided
+// from sizes and strides only. This avoids the tensor.is_contiguous() call.
+// Like PyTorch, the stride of a size-1 dim is ignored and an empty tensor is
+// contiguous; a stride of 0 on a dim with size > 1 (expanded) is not.
+inline bool is_contiguous_by_strides(const torch::stable::Tensor &tensor) {
+  const auto sizes = tensor.sizes();
+  const auto strides = tensor.strides();
+  int64_t expected_stride = 1;
+  for (int64_t dim = tensor.dim() - 1; dim >= 0; --dim) {
+    if (sizes[dim] == 0) {
+      return true;
+    }
+    if (sizes[dim] != 1) {
+      if (strides[dim] != expected_stride) {
+        return false;
+      }
+      expected_stride *= sizes[dim];
+    }
+  }
+  return true;
+}
+
 // Sizes and strides of a 2-d [N, K] (nn.Linear layout) weight read as the
 // [K, N] right-hand side of input @ weight^T. No data is copied.
 struct LinearWeightKN {

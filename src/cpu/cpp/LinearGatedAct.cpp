@@ -9,6 +9,7 @@
 #include "MatmulUtils.hpp"
 #include "Utils.hpp"
 
+#include <c10/util/StringUtil.h>
 #include <string>
 #include <string_view>
 #include <torch/csrc/stable/library.h>
@@ -110,7 +111,13 @@ void run_linear_gated_act(
       map_activation_to_gated_act<zendnnl::lowoha::matmul::matmul_gated_act_t>(
           activation, kOpName);
 
-  const auto input_2d = get_2d_view(get_contiguous_view(input));
+  if (zentorch_checks_enabled()) {
+    ZENTORCH_CHECK(is_contiguous_by_strides(input), kOpName,
+                   ": input must be contiguous, got sizes [",
+                   c10::Join(", ", input.sizes()), "] and strides [",
+                   c10::Join(", ", input.strides()), "]");
+  }
+  const auto input_2d = get_2d_view(input);
   torch::stable::Tensor out_2d = get_2d_view(out);
   const int M = static_cast<int>(input_2d.size(0));
   const int K = static_cast<int>(input_2d.size(1));

@@ -28,8 +28,13 @@ class OptimizePass(CustomGraphPass):
         return byte_str_s
 
     def uuid(self):
-        # needed for inductor caching
-        uuid_val = get_hash_for_files((__file__,))
+        # needed for inductor caching. The lowerings and layout constraints
+        # decide the strides the ops are called with, so they are hashed too.
+        from . import _lowerings, _meta_registrations
+
+        uuid_val = get_hash_for_files(
+            (__file__, _lowerings.__file__, _meta_registrations.__file__)
+        )
         uuid_val_str = self.__bytes_to_str(uuid_val)
         return uuid_val_str
 

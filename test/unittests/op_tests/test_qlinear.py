@@ -710,28 +710,35 @@ class Test_Qlinear(QLinearTestCase):
             self.data.output_scales["per_tensor"][output_dtype]["positive_scales"],
             self.data.output_zero_points["per_tensor"][output_dtype],
         )
-        # Row-major and column-major [N, K] weights.
-        for layout_weight in (weight, weight.t().contiguous().t()):
-            _clear_weight_cache()
-            self.get_and_compare_qlinear_output(
-                qdq_linear_output,
-                self.data.x_for_qlinear[input_dtype][input_dim],
-                layout_weight,
-                self.data.x_scales["per_tensor"],
-                get_comp_zero_points(
-                    self.data.x_zero_points["per_tensor"][input_dtype][
-                        q_zero_points_dtype
-                    ]
-                ),
-                self.data.y_scales_square[q_granularity_val],
-                get_comp_zero_points(self.data.y_zero_points_square[q_granularity_val]),
-                bias=bias,
-                output_scales=self.data.output_scales["per_tensor"][output_dtype][
-                    "positive_scales"
-                ],
-                output_zero_points=output_zero_points,
-                output_dtype=actual_output_dtype,
-            )
+        layouts = {
+            "row_major": weight,
+            "column_major": weight.t().contiguous().t(),
+        }
+        for layout, layout_weight in layouts.items():
+            with self.subTest(layout=layout):
+                # ZenDNN caches weights by data pointer.
+                _clear_weight_cache()
+                self.get_and_compare_qlinear_output(
+                    qdq_linear_output,
+                    self.data.x_for_qlinear[input_dtype][input_dim],
+                    layout_weight,
+                    self.data.x_scales["per_tensor"],
+                    get_comp_zero_points(
+                        self.data.x_zero_points["per_tensor"][input_dtype][
+                            q_zero_points_dtype
+                        ]
+                    ),
+                    self.data.y_scales_square[q_granularity_val],
+                    get_comp_zero_points(
+                        self.data.y_zero_points_square[q_granularity_val]
+                    ),
+                    bias=bias,
+                    output_scales=self.data.output_scales["per_tensor"][
+                        output_dtype
+                    ]["positive_scales"],
+                    output_zero_points=output_zero_points,
+                    output_dtype=actual_output_dtype,
+                )
 
 
 if __name__ == "__main__":

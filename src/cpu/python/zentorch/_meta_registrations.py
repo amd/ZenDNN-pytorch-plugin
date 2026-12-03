@@ -4,6 +4,7 @@
 # ******************************************************************************
 
 import torch
+from torch._inductor import ir
 from torch._inductor.lowering import make_fallback
 import functools
 
@@ -1168,13 +1169,60 @@ def meta_zentorch_fused_ffn_concat_out(
     return
 
 
-make_fallback(torch.ops.zentorch.zentorch_addmm)
-make_fallback(torch.ops.zentorch.zentorch_addmm_1dbias)
+def _require_contiguous_args(op, *names):
+    """Inductor layout constraint that makes the named args of `op` contiguous.
+    Used instead of the needs_contiguous_strides op tag, which covers every
+    tensor arg and would also copy the weight mat2 of mm and addmm, which the
+    op reads with its own strides.
+    """
+    arg_indices = {arg.name: i for i, arg in enumerate(op._schema.arguments)}
+    indices = {name: arg_indices[name] for name in names}
+
+    def constraint(fx_node, *args, **kwargs):
+        args, kwargs = list(args), dict(kwargs)
+        for name, i in indices.items():
+            if name in kwargs:
+                kwargs[name] = ir.ExternKernel.require_contiguous(kwargs[name])
+            else:
+                args[i] = ir.ExternKernel.require_contiguous(args[i])
+        return tuple(args), kwargs
+
+    return constraint
+
+
+# The C++ matmul ops expect a contiguous activation and add input; Inductor
+# provides them. mat2 (the weight) is left untouched, except for baddbmm,
+# where it is a runtime operand and the op no longer copies it.
+make_fallback(
+    torch.ops.zentorch.zentorch_addmm,
+    layout_constraint=_require_contiguous_args(
+        torch.ops.zentorch.zentorch_addmm.default, "self", "mat1"
+    ),
+)
+make_fallback(
+    torch.ops.zentorch.zentorch_addmm_1dbias,
+    layout_constraint=_require_contiguous_args(
+        torch.ops.zentorch.zentorch_addmm_1dbias.default, "self", "mat1"
+    ),
+)
 make_fallback(torch.ops.zentorch.zentorch_embedding_bag)
+# zentorch_bmm and zentorch_bmm.out carry at::Tag::needs_contiguous_strides,
+# which already makes all their tensor args contiguous, so
+# _require_contiguous_args is not used for them (it would be ignored).
 make_fallback(torch.ops.zentorch.zentorch_bmm)
 make_fallback(torch.ops.zentorch.zentorch_bmm.out)
-make_fallback(torch.ops.zentorch.zentorch_baddbmm)
-make_fallback(torch.ops.zentorch.zentorch_mm)
+make_fallback(
+    torch.ops.zentorch.zentorch_baddbmm,
+    layout_constraint=_require_contiguous_args(
+        torch.ops.zentorch.zentorch_baddbmm.default, "self", "mat1", "mat2"
+    ),
+)
+make_fallback(
+    torch.ops.zentorch.zentorch_mm,
+    layout_constraint=_require_contiguous_args(
+        torch.ops.zentorch.zentorch_mm.default, "self"
+    ),
+)
 make_fallback(torch.ops.zentorch.zentorch_horizontal_embedding_bag_group)
 make_fallback(torch.ops.zentorch.zentorch_horizontal_embedding_group)
 # `zentorch_rms_norm`, `zentorch_add_rms_norm_`, (`zentorch_quant_embedding_bag.{default,out}`, `zentorch_embedding`,

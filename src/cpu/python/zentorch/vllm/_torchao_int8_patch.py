@@ -154,10 +154,12 @@ def _register_int8_tensor_handlers(Int8Tensor) -> None:
             # per-channel scale / 1-D bias) these are no-ops; a non-contiguous
             # param (e.g. a permuted weight) is copied here -- per-call in
             # eager, but constant-folded once under torch.compile + freezing.
-            # The C++ op assumes contiguity for weight/scales/bias (and only
-            # asserts it under ZENTORCH_ENABLE_CHECKS -- it no longer calls
-            # .contiguous() itself), so this normalization at the boundary is
-            # what upholds that contract.
+            # The C++ op assumes contiguity for the activation and
+            # weight/scales/bias (and only asserts it under
+            # ZENTORCH_ENABLE_CHECKS -- it no longer calls .contiguous()
+            # itself), so this normalization at the boundary is what upholds
+            # that contract. The activation copy is per call in eager, a no-op
+            # when it is already contiguous; Inductor drops it when compiled.
             weight_int8 = weight_tensor.qdata.contiguous()
             weight_scales = weight_tensor.scale.contiguous()
             if weight_scales.dim() == 2 and weight_scales.shape[-1] == 1:
@@ -165,7 +167,7 @@ def _register_int8_tensor_handlers(Int8Tensor) -> None:
             bias = bias.contiguous() if bias is not None else None
             counters["zentorch"]["zentorch_dynamic_qlinear"] += 1
             return torch.ops.zentorch.zentorch_dynamic_qlinear(
-                activation_tensor,
+                activation_tensor.contiguous(),
                 weight_int8,
                 weight_scales,
                 bias,
