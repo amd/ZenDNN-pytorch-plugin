@@ -185,15 +185,14 @@ WOQ_Y_RANGE = Range(1, 10)
 WOQ_K_RANGE = Range(3, 10)
 WOQ_QZEROS_NONZERO_DIM_RANGE = Range(15, 15)
 
-# Int4 opaque tensor path (tinygemm) constraints:
-#   out_features must be a multiple of 64 (BLOCK_N in unpack_int4pack_to_int8)
-#   group_size must be 32, 64, 128, or 256 (_weight_int4pack_mm_for_cpu)
-#   in_features = group_size * multiplier (must be divisible by group_size)
+# DA8W4 (packed-s4 zentorch_dynamic_qlinear) shape sweep:
+#   (in_features / group_size) % 4 == 0 (kernel), in_features % 8 == 0 (repack)
+#   in_features = group_size * multiplier
+# E2M1 tests reuse only WOQ_INT4_BATCH_RANGE (shapes: WOQ_MXFP4_*).
 WOQ_INT4_BATCH_RANGE = [1, 2, 3, 4, 5, 6, 7, 8]
 WOQ_INT4_OUT_FEATURES_OPT = [64, 128]
 WOQ_INT4_GROUP_SIZE_OPT = [128, 256]
 WOQ_INT4_IN_FEATURES_MULT_OPT = [256, 512, 1024]
-WOQ_INT4_BIAS_OPT = [True, False]
 
 # Weight-dtype mode enum for group-matmul tests
 

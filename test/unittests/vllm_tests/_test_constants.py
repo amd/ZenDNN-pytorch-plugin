@@ -5,7 +5,6 @@
 
 import importlib.util
 
-TORCHAO_AVAILABLE = importlib.util.find_spec("torchao") is not None
 VLLM_AVAILABLE = importlib.util.find_spec("vllm") is not None
 
 if VLLM_AVAILABLE:

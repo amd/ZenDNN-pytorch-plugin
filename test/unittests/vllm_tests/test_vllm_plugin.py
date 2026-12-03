@@ -17,7 +17,6 @@ from ._test_utils import load_source_vllm_module
 
 
 EXPECTED_PATCHES = [
-    "TorchAO",
     "Int8MoE",
     "FusedMLP",
     "CPUSdpa",
@@ -50,6 +49,7 @@ REMOVED_PATCHES = [
     "WhisperTruncation",
     "GptOssStreamedExpert",
     "Da8w4Kernel",
+    "TorchAO",
 ]
 
 

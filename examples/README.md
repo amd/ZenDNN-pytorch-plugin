@@ -54,4 +54,4 @@ python bf16_llm_example.py
 - Console: Generated text for each input prompt, printed as prompt/output pairs
 
 ## Quantization
-Quantized LLM inference (LLM-Compressor, TorchAO) and DLRMv2 PT2E quantization examples. See [quantization/README.md](quantization/README.md) for details.
+Quantized LLM inference (LLM-Compressor) and DLRMv2 PT2E quantization examples (TorchAO). See [quantization/README.md](quantization/README.md) for details.

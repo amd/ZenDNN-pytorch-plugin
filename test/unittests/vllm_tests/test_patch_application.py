@@ -33,8 +33,6 @@ _PATCH_TARGETS = [
      "vllm.model_executor.layers.quantization.compressed_tensors."
      "compressed_tensors_moe.compressed_tensors_moe_w8a8_int8",
      "CompressedTensorsW8A8Int8MoEMethod", "_zentorch_int8_moe_patched", None),
-    ("TorchAO", "vllm.model_executor.layers.quantization.torchao",
-     "TorchAOConfig", "_zentorch_moe_patched", None),
     ("GatedDeltaNet",
      "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
      "QwenGatedDeltaNetAttention", "_zentorch_gdn_patched", "forward_cpu"),
@@ -44,11 +42,6 @@ _PATCH_TARGETS = [
      "vllm.model_executor.kernels.linear.scaled_mm.zentorch",
      "ZentorchInt8ScaledMMLinearKernel", "_zentorch_da8w8_prepack_patched",
      "process_weights_after_loading"),
-]
-
-# Pre-0.29 import-hook state to reset when testing those releases.
-_OWN_HOOK_FLAGS = [
-    ("zentorch.vllm._moe_class", "_MOE_HOOK_INSTALLED"),
 ]
 
 
@@ -70,8 +63,6 @@ class TestPatchApplication(unittest.TestCase):
 
         ih._handled.clear()
         ih._fns.clear()
-        for modname, flag in _OWN_HOOK_FLAGS:
-            setattr(importlib.import_module(modname), flag, False)
 
         # AVX-512 gates register(); mock it True so patch INSTALLATION proceeds
         # on any CI (only kernel EXECUTION needs the hardware).

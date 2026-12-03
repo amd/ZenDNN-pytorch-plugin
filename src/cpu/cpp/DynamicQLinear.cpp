@@ -215,9 +215,9 @@ static void dispatch_dynamic_qlinear(
   // The impl reads weight / weight_scales / bias through raw data_ptr() with
   // hardcoded leading dims (weight ldb = K), so they MUST be contiguous. These
   // are static params, so normalizing them is the caller's responsibility: the
-  // frontends that lower to this op (e.g. the torchao Int8Tensor replacement)
-  // pass contiguous weight/scales/bias, and the Inductor lowering pins the same
-  // contiguity for the compiled / cpp_wrapper path.
+  // frontends that lower to this op pass contiguous weight/scales/bias, and the
+  // Inductor lowering pins the same contiguity for the compiled / cpp_wrapper
+  // path.
   //
   // We deliberately do NOT call .contiguous() here. Doing so would silently fix
   // a non-contiguous tensor coming from a buggy replacement path by copying it

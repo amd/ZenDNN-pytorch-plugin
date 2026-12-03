@@ -72,7 +72,4 @@ void zentorch_woq_linear_binary_binary_out(
 torch::stable::Tensor
 zentorch_woq_repack_weight(const torch::stable::Tensor &unpacked_weight);
 
-torch::stable::Tensor
-zentorch_woq_repack_from_int4pack(const torch::stable::Tensor &packed_weight);
-
 } // namespace zentorch

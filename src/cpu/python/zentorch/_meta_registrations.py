@@ -1140,18 +1140,6 @@ def meta_zentorch_woq_repack_weight(unpacked_weight):
     )
 
 
-@register_meta("zentorch_woq_repack_from_int4pack")
-def meta_zentorch_woq_repack_from_int4pack(
-    packed_weight,
-):
-    N = packed_weight.size(0)
-    # TODO: Use dtype to calculate number of bits packed instead of hardcoding "* 2"
-    # For uint4-packed input, each byte stores 2 values (4 bits each)
-    K = packed_weight.size(1) * 2
-    K_packed = K // 8
-    return packed_weight.new_empty((N, K_packed), dtype=torch.int32)
-
-
 @register_meta("zentorch_fused_ffn_concat", "out")
 def meta_zentorch_fused_ffn_concat_out(
     output,
@@ -1235,7 +1223,6 @@ make_fallback(torch.ops.zentorch.zentorch_weight_prepack_for_linear)
 make_fallback(torch.ops.zentorch.zentorch_weight_prepack_for_dynamic_qlinear)
 make_fallback(torch.ops.zentorch.zentorch_group_matmul.out)
 make_fallback(torch.ops.zentorch.zentorch_woq_repack_weight)
-make_fallback(torch.ops.zentorch.zentorch_woq_repack_from_int4pack)
 if hasattr(torch.ops.zentorch, "zentorch_sdpa"):
     make_fallback(torch.ops.zentorch.zentorch_sdpa)
     make_fallback(torch.ops.zentorch.zentorch_sdpa.out)

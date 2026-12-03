@@ -19,7 +19,6 @@ Reference: https://blog.vllm.ai/2025/11/20/vllm-plugin-system.html
 
 from __future__ import annotations
 
-import importlib.util
 import os
 import sys
 
@@ -27,20 +26,8 @@ import torch
 from packaging import version as pkg_version
 
 from zentorch._logging import get_logger
-from zentorch._utils import (
-    counters,
-    _SUPPORTED_MOE_ACTIVATIONS,
-    zentorch_device_supported,
-)
+from zentorch._utils import zentorch_device_supported
 
-# Re-exported at module scope so tests can mock the Int8Tensor dispatch impl
-# (see _apply_torchao_patch); the import has no torchao dependency itself.
-from zentorch.vllm._torchao_int8_patch import (  # noqa: E402, F401
-    _apply_torchao_int8_tensor_patch_impl,
-)
-from zentorch.vllm._moe_class import (  # noqa: E402, F401
-    _apply_torchao_moe_patch_impl,
-)
 from zentorch.vllm._int8_moe_patch import (  # noqa: E402, F401
     _apply_int8_moe_patch_impl,
 )
@@ -119,142 +106,6 @@ def is_supported_torch() -> bool:
 
     version = TorchVersion(torch.__version__)
     return TORCH_VERSION <= version < (TORCH_VERSION[0], TORCH_VERSION[1] + 1)
-
-
-# ---------------------------------------------------------------------------
-# zentorch_fused_moe forward (used by the TorchAO MoE method)
-# ---------------------------------------------------------------------------
-#
-# Runs the full MoE FFN block (token grouping -> W13 GEMM -> gated activation
-# -> W2 GEMM -> weighted reduce) inside one ZenDNN group_matmul_direct call.
-
-
-def _moe_forward_zentorch(
-    self,
-    layer,
-    input,
-    topk_weights,
-    topk_ids,
-    activation,
-    global_num_experts: int = -1,
-    apply_router_weight_on_input: bool = False,
-):
-    """CPUFusedMOE forward replacement dispatching to zentorch_fused_moe.
-
-    Mirrors vLLM's forward_grouped_gemm / forward_torch signature so the
-    enclosing CPUFusedMOE.__call__ can hand off to us transparently.
-    """
-    # Activation may arrive as a MoEActivation enum or a raw string.
-    act = activation if isinstance(activation, str) else activation.value
-    if act not in _SUPPORTED_MOE_ACTIVATIONS:
-        raise ValueError(
-            f"[zentorch] Unsupported activation {act!r}. "
-            f"Must be one of {_SUPPORTED_MOE_ACTIVATIONS}"
-        )
-
-    # Op's reduce post-op writes every element -> no zero-init needed.
-    output = torch.empty_like(input)
-
-    if apply_router_weight_on_input:
-        # Match vLLM: pre-apply the K=1 router weight to the input then signal
-        # the op to skip its own weighted reduce.
-        input = input.mul(topk_weights.to(input.dtype))
-
-    torch.ops.zentorch.zentorch_fused_moe(
-        output,
-        input,
-        layer.w13_weight,
-        layer.w2_weight,
-        getattr(layer, "w13_bias", None),
-        getattr(layer, "w2_bias", None),
-        topk_weights,
-        topk_ids,
-        apply_router_weight_on_input,  # skip_weighted
-        act,
-        getattr(layer, "w13_scale", None),
-        getattr(layer, "w2_scale", None),
-    )
-    return output
-
-
-def extract_int8_moe_scales(layer) -> None:
-    """Split torchao ``Int8Tensor`` expert weights into raw int8 ``qdata`` plus
-    floating-point scales (``w13_scale`` / ``w2_scale``) on ``layer``, and make
-    both weight tensors contiguous.
-
-    ``zentorch_fused_moe`` consumes the ``[E, ...]`` weights via per-expert
-    ``.select(0, e)``; ZenDNN's group_matmul expects each per-expert slice to be
-    row-major contiguous, which only holds when the parent ``[E, ...]`` tensor is
-    contiguous. Normalizing once here keeps the hot path free of per-call copies.
-
-    Used by ``TorchAOFusedMoEMethod``.
-    """
-    from vllm.model_executor.layers.quantization.utils.layer_utils import (
-        replace_parameter,
-    )
-
-    if importlib.util.find_spec("torchao") is None:
-        logger.info(
-            "[zentorch] torchao not installed, skipping Int8Tensor scale extraction"
-        )
-    else:
-        from torchao.quantization.quantize_.workflows.int8.int8_tensor import (
-            Int8Tensor,
-        )
-
-        for weight_attr, scale_attr in [
-            ("w13_weight", "w13_scale"),
-            ("w2_weight", "w2_scale"),
-        ]:
-            w = getattr(layer, weight_attr, None)
-            if isinstance(w, Int8Tensor):
-                weight_scales = w.scale
-                if weight_scales.shape[-1] == 1:
-                    weight_scales = weight_scales.squeeze(-1).contiguous()
-                if weight_scales.dtype not in (
-                    torch.float32,
-                    torch.bfloat16,
-                    torch.float16,
-                ):
-                    raise ValueError(
-                        f"[zentorch] {weight_attr}.scale must be float32 "
-                        f"or bfloat16 or float16, got {weight_scales.dtype}"
-                    )
-                setattr(layer, scale_attr, weight_scales)
-                replace_parameter(layer, weight_attr, w.qdata)
-
-    if not layer.w13_weight.is_contiguous():
-        replace_parameter(layer, "w13_weight", layer.w13_weight.contiguous())
-    if not layer.w2_weight.is_contiguous():
-        replace_parameter(layer, "w2_weight", layer.w2_weight.contiguous())
-
-    # Bump the per-replacement counter (matches _custom_op_replacement.py).
-    counters["zentorch"]["zentorch_fused_moe"] += 1
-
-
-# ---------------------------------------------------------------------------
-# TorchAO patch (Int4 opaque tensor config/ops + Int8Tensor + FusedMoE)
-# ---------------------------------------------------------------------------
-
-
-def _apply_torchao_patch() -> bool:
-    """Register TorchAO hooks when torchao is installed, else skip."""
-    if importlib.util.find_spec("torchao") is None:
-        logger.info("[zentorch] TorchAO not installed, skipping TorchAO patch")
-        return False
-    from ._torchao_int4_opaque_patch import (
-        _register_int4_opaque_tensor_config,
-        _register_int4_slice_op,
-    )
-
-    _register_int4_opaque_tensor_config()
-    _register_int4_slice_op()
-    _apply_torchao_int8_tensor_patch_impl()
-    _apply_torchao_moe_patch_impl()
-    logger.info(
-        "[zentorch] Registered TorchAO operations (Int4 + Int8Tensor + FusedMoE)."
-    )
-    return True
 
 
 # ---------------------------------------------------------------------------
@@ -443,7 +294,6 @@ def _apply_cpu_sdpa_patch() -> bool:
 # Order matters only in that the import hooks must be armed before the target
 # vLLM modules load; register() runs at process startup, well before that.
 _PATCHES = (
-    ("TorchAO", _apply_torchao_patch),
     ("Int8MoE", _apply_int8_moe_patch_impl),
     ("FusedMLP", _apply_fused_mlp_patch_impl),
     ("CPUSdpa", _apply_cpu_sdpa_patch),

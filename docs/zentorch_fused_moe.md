@@ -45,7 +45,7 @@ input [T, H]
 
 The C++ op assembles the per-active-expert input buffers and the routing metadata, then delegates the actual GEMMs + post-ops to `zentorch_group_matmul_out_impl` (which wraps ZenDNN LowOHA's `group_matmul_direct`). The full chain runs inside one backend call.
 
-The op is the C++ landing pad for vLLM's `CPUFusedMOE` forward (patched by `src/cpu/python/zentorch/vllm/__init__.py`); its schema mirrors vLLM's `cpu_fused_moe` signature so the patched dispatch can swap the op name without touching call sites.
+The op is the C++ landing pad vLLM's CPU MoE methods dispatch into: `CompressedTensorsW8A8Int8MoEMethod` (patched by `vllm/_int8_moe_patch.py`) for DA8W8, and vLLM's native ZEN_CPU WNA16 backend (`ZentorchExpertsInt4DA8W4` in `vllm/model_executor/layers/fused_moe/experts/zentorch_moe.py`) for DA8W4.
 
 **One op, three weight regimes.** The same schema and single backend call serve three weight formats:
 
@@ -62,7 +62,7 @@ The DA8W4 regime is symmetric-only (no zero-points) and needs no `expert_map` (C
 
 > **Note:**
 > - The op is an **out variant**: `output` is allocated by the caller and mutated in place. The schema marks it `Tensor(a!)` and the op returns `()`. The caller does **not** need to zero-initialise it — the weighted-reduce post-op writes every `[T, H]` element (the `k = 0` slot initialises, `k > 0` accumulate).
-> - Shape / dtype / bias validation is performed once by the producing Python layer — the `CPUFusedMOE` patch (`vllm/__init__.py`) for bf16 / DA8W8, or the DA8W4 experts backend (`vllm/model_executor/layers/fused_moe/experts/zentorch_moe.py`) for DA8W4. The C++ op still fail-fasts on `E_a > 1`, `topk_id` values in `[0, E)`, unique-token preconditions (contiguous bf16, AVX-512, `T>0`), and grouped-buffer contiguity. DA8W8/DA8W4 activation dtype is enforced in `GroupMatmul.cpp`.
+> - Shape / dtype / bias validation is performed once by the producing Python layer — `vllm/_int8_moe_patch.py` for DA8W8, or the DA8W4 experts backend (`vllm/model_executor/layers/fused_moe/experts/zentorch_moe.py`) for DA8W4. The C++ op still fail-fasts on `E_a > 1`, `topk_id` values in `[0, E)`, unique-token preconditions (contiguous bf16, AVX-512, `T>0`), and grouped-buffer contiguity. DA8W8/DA8W4 activation dtype is enforced in `GroupMatmul.cpp`.
 > - GEMM work is the **active set** of size E_a ≤ E (experts that received at least one token). `w13` / `w2` lists passed to GroupMatmul are still sized **E** (active prefix + inactive prepack tail); bias, weight-scale, and `src_scales` lists are sized E_a.
 
 ## 2. Motivation
@@ -151,11 +151,11 @@ torch.ops.zentorch.zentorch_fused_moe(
 | `act` | One of `'silu'`, `'gelu'`, `'gelu_tanh'`, `'swigluoai'` |
 | Active experts | `E_a > 1` required (`group_matmul_direct` needs ≥ 2 active experts); `E_a == 1` raises |
 
-Validation of stacked 3D weights / biases / scales lives in the producing Python layer — `_moe_forward_zentorch` / patch install in `src/cpu/python/zentorch/vllm/__init__.py` for BF16/DA8W8, or the DA8W4 experts backend for DA8W4. The C++ fused-MoE op still checks `E_a > 1`, `topk_id[i] ∈ [0, E)`, unique-token preconditions, and grouped-buffer contiguity. The routed frontend classifies stacked BF16/DA8W8/DA8W4 weights and checks that `w13` and `w2` use the same regime; the legacy path performs the corresponding per-expert checks in `zentorch_group_matmul_out_impl`.
+Validation of stacked 3D weights / biases / scales lives in the producing Python layer — `vllm/_int8_moe_patch.py` for DA8W8, or the DA8W4 experts backend (`vllm/model_executor/layers/fused_moe/experts/zentorch_moe.py`) for DA8W4. The C++ fused-MoE op still checks `E_a > 1`, `topk_id[i] ∈ [0, E)`, unique-token preconditions, and grouped-buffer contiguity. The routed frontend classifies stacked BF16/DA8W8/DA8W4 weights and checks that `w13` and `w2` use the same regime; the legacy path performs the corresponding per-expert checks in `zentorch_group_matmul_out_impl`.
 
 ### Dynamic A8W8 quantization support
 
-When `w13` or `w2` weights are `torch.int8`, the corresponding `w13_scales` / `w2_scales` tensors must be provided. The Python patch layer (`_patched_init`) automatically detects DA8W8 weights when `torchao` is installed: it checks `isinstance(w, Int8Tensor)` for each weight attribute, extracts `w.scale` with a `shape[-1] == 1` check (handles both 2D and 3D scale layouts), validates dtype (f32/bf16), and calls `replace_parameter(layer, weight_attr, w.qdata)` to replace the Int8Tensor with its raw int8 data. The forward path (`_moe_forward_zentorch`) fetches scales via `getattr(layer, "w13_scale", None)`.
+When `w13` or `w2` weights are `torch.int8`, the corresponding `w13_scales` / `w2_scales` tensors must be provided by the calling Python layer, which is also responsible for handing the op contiguous `w13`/`w2` weight and scale tensors.
 
 ## 6. Design
 
@@ -395,7 +395,7 @@ is supported). The DA8W8 tests override `k_list` to satisfy their shape constrai
 
 When `w13_scales` or `w2_scales` is provided:
 
-1. **Python layer** (`vllm/__init__.py`): At init time (`_patched_init`), loops over `("w13_weight", "w13_scale")` and `("w2_weight", "w2_scale")` pairs. For each, checks `isinstance(w, Int8Tensor)`, extracts `w.scale`, applies a `weight_scales.shape[-1] == 1` check (handles both 2D `[N, 1]` and 3D `[E, N, 1]` scale layouts), squeezes and validates dtype (f32/bf16), stores as `layer.<scale_attr>`, and calls `replace_parameter(layer, weight_attr, w.qdata)` inside the loop to replace the Int8Tensor with its raw int8 data. Forward path fetches via `getattr(layer, "w13_scale", None)`. Same for w2.
+1. **Python layer**: the calling MoE method normalizes `w13_weight` / `w2_weight` and their scales to contiguous storage before invoking the op, so `zentorch_fused_moe` can slice them per-expert.
 2. **FusedMoe.cpp**: Per-active-expert slicing from `ExpertSliceCache` (`w13_scales.select(0, e)` / `w2_scales.select(0, e)` on first encounter of that tensor). Passed to `zentorch_group_matmul_out_impl` as `w13_scales` / `w2_scales`. Unique-token `src_scales` are the grouped `[M_e, 1]` f32 buffers, not a schema arg on `zentorch_fused_moe`.
 3. **GroupMatmul.cpp**:
    - **Op1 (w13), unique-token:** int8 `inputs` + filled f32 `src_scales` from `dynamic_per_token_quant_bf16_s8_native` (converted to `wei_scale` dtype if they differ). `dynamic_quant = false`. Fused w2: caller bf16 `gemm_outputs` as `dst_down`.
@@ -511,5 +511,5 @@ DA8W4 (`s4` weight) is **not** in ZenDNN's M-tile (ALGO 2) / N-tile (ALGO 3) reg
 - Source: `src/cpu/cpp/FusedMoE.cpp` (Phase 1 + dispatch) and `src/cpu/cpp/GroupMatmul.cpp` (backend wrapper, incl. the DA8W4 branch). Meta kernels: `_meta_registrations.py` (`zentorch_fused_moe` is an AOTI shim, not `make_fallback`; `zentorch_group_matmul.out` is `make_fallback`).
 - Env: `src/cpu/cpp/EnvReader.hpp` (`ZENTORCH_MOE_ROUTED`, `ZENTORCH_MOE_PREQUANT`, `ZENTORCH_TWO_PASS`, `ZENTORCH_USE_SCRATCHPAD`, `ZENTORCH_ENABLE_CHECKS`).
 - Tests: `test/unittests/op_tests/test_group_matmul.py`; flush hook `zentorch_flush_moe_weight_cache`.
-- vLLM integration: `src/cpu/python/zentorch/vllm/__init__.py` (`_moe_forward_zentorch`, `FusedMoEPatch`, `ZENTORCH_FUSED_MOE=1`) for bf16 / DA8W8; `vllm/model_executor/layers/fused_moe/experts/zentorch_moe.py` (`ZentorchExpertsInt4DA8W4`, `VLLM_CPU_INT4_W4A8`) for DA8W4.
+- vLLM integration: `src/cpu/python/zentorch/vllm/_int8_moe_patch.py` (`CompressedTensorsW8A8Int8MoEMethod`) for DA8W8; `vllm/model_executor/layers/fused_moe/experts/zentorch_moe.py` (`ZentorchExpertsInt4DA8W4`, `VLLM_CPU_INT4_W4A8`) for DA8W4.
 - LowOHA Op2 quantization: [zentorch_group_matmul.md](./zentorch_group_matmul.md) §6.4 "Dynamic quantization — DA8W8 and DA8W4" — documents `fused.down_scale` and the Op2-inherits-Op1 quant contract.

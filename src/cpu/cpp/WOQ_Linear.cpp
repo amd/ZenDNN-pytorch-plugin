@@ -434,85 +434,6 @@ zentorch_woq_repack_weight(const torch::stable::Tensor &unpacked_weight) {
   return weight_packed_rowwise;
 }
 
-// Unpacks PyTorch's int4pack layout (uint8 tensor) into a plain int8 tensor
-// where each element holds one uint4 value.
-torch::stable::Tensor
-unpack_int4pack_to_int8(const torch::stable::Tensor &packed_weight) {
-  ZENTORCH_CHECK(packed_weight.scalar_type() == c10::kByte,
-                 "packed_weight must have dtype uint8, got ",
-                 packed_weight.scalar_type());
-  ZENTORCH_CHECK(packed_weight.dim() == 2, "packed_weight must be 2D, got ",
-                 packed_weight.dim(), "D");
-  // Infer original dimensions
-  // Packed format: [N, K/2] where N is number of rows, K is number of columns
-  int N = packed_weight.size(0);      // Number of rows
-  int K_half = packed_weight.size(1); // K/2 (packed columns)
-  int K = K_half * 2;                 // K (full columns after unpacking)
-  // Tensor for unpacked weights [N, K], dtype int8 (one uint4 value per
-  // element)
-  std::vector<int64_t> unpacked_sizes = {N, K};
-  torch::stable::Tensor weight_unpacked = torch::stable::empty(
-      unpacked_sizes, c10::kChar, std::nullopt, packed_weight.device());
-  // Get raw pointers to tensor data
-  const uint8_t *packed_strided_data = packed_weight.const_data_ptr<uint8_t>();
-  int8_t *weight_data = weight_unpacked.mutable_data_ptr<int8_t>();
-  // BLOCK_N = 64 is fixed by PyTorch's int4pack layout (see
-  // aten/src/ATen/native/cpu/int4mm_kernel.cpp), which always groups rows
-  // into blocks of 64 regardless of the CPU's SIMD width. The unpacking
-  // math below (16 iterations x 4 interleaved rows, 32-byte column stride)
-  // is specific to this block size. PyTorch pads N to a multiple of BLOCK_N,
-  // so the source data always has full blocks. We validate this upfront.
-  // TODO: Include BLOCK_N from the appropriate torch header instead of
-  // hardcoding it.
-  constexpr int BLOCK_N = 64;
-  ZENTORCH_CHECK(N % BLOCK_N == 0, "packed_weight row count (", N,
-                 ") must be a multiple of ", BLOCK_N,
-                 ". The int4pack format from PyTorch pads N to BLOCK_N; "
-                 "receiving an unpadded tensor indicates a packing mismatch.");
-  const int NB = N / BLOCK_N;
-  // Parallel processing over blocks of rows
-  torch::stable::parallel_for(0, NB, 0, [&](int64_t begin, int64_t end) {
-    for (const auto i : c10::irange(begin, end)) {
-      // Calculate source pointer for this block in strided packed data
-      // Each block contains K columns * BLOCK_N rows / 2 (2 values per byte)
-      const uint8_t *src = packed_strided_data + i * K * BLOCK_N / 2;
-      // Calculate destination pointer for this block in unpacked data
-      int8_t *dst = weight_data + i * BLOCK_N * K;
-      // Process each column
-      for (const auto k : c10::irange(K)) {
-        // Process 16 iterations to handle 64 rows (16 * 4 values = 64 rows)
-        for (const auto d : c10::irange(16)) {
-          // Layout for each column:
-          //   - Bytes [0..15]:  packed02 for d=[0..15] (contains val0, val2)
-          //   - Bytes [16..31]: packed13 for d=[0..15] (contains val1, val3)
-          uint8_t packed02 = src[k * 32 + d];      // Contains val0, val2
-          uint8_t packed13 = src[k * 32 + 16 + d]; // Contains val1, val3
-
-          // Extract 4-bit values, keep as unsigned (0-15)
-          int8_t val0 = static_cast<int8_t>(packed02 & 0x0F);
-          int8_t val2 = static_cast<int8_t>((packed02 >> 4) & 0x0F);
-          int8_t val1 = static_cast<int8_t>(packed13 & 0x0F);
-          int8_t val3 = static_cast<int8_t>((packed13 >> 4) & 0x0F);
-          // The packing read from strided rows: (d+0), (d+16), (d+32), (d+48)
-          // We restore values to these same positions in row-major layout
-          dst[(d + 0) * K + k] = val0;  // Row (d+0),  column k
-          dst[(d + 16) * K + k] = val1; // Row (d+16), column k
-          dst[(d + 32) * K + k] = val2; // Row (d+32), column k
-          dst[(d + 48) * K + k] = val3; // Row (d+48), column k
-        }
-      }
-    }
-  });
-  return weight_unpacked;
-}
-
-torch::stable::Tensor
-zentorch_woq_repack_from_int4pack(const torch::stable::Tensor &packed_weight) {
-  torch::stable::Tensor weight_unpacked =
-      unpack_int4pack_to_int8(packed_weight);
-  return zentorch_woq_repack_weight(weight_unpacked);
-}
-
 STABLE_TORCH_LIBRARY_FRAGMENT(zentorch, m) {
   m.def("zentorch_woq_linear(Tensor input, Tensor weight, "
         "Tensor weight_scales, Tensor? weight_zero_points, "
@@ -595,9 +516,6 @@ STABLE_TORCH_LIBRARY_FRAGMENT(zentorch, m) {
         {at::Tag::needs_fixed_stride_order});
 
   m.def("zentorch_woq_repack_weight(Tensor unpacked_weight) -> Tensor");
-
-  m.def("zentorch_woq_repack_from_int4pack(Tensor "
-        "packed_weight) -> Tensor");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(zentorch, CPU, m) {
@@ -664,8 +582,6 @@ STABLE_TORCH_LIBRARY_IMPL(zentorch, CPU, m) {
 
   m.impl("zentorch_woq_repack_weight",
          TORCH_BOX(&zentorch::zentorch_woq_repack_weight));
-  m.impl("zentorch_woq_repack_from_int4pack",
-         TORCH_BOX(&zentorch::zentorch_woq_repack_from_int4pack));
 }
 
 } // namespace zentorch

@@ -137,12 +137,11 @@ from zentorch_test_utils import (  # noqa: 402 # noqa: F401
     woq_dtypes,
     WOQ_X_RANGE,
     WOQ_Y_RANGE,
-    # woq int4 opaque tensor variables
+    # woq packed-s4 (DA8W4 / E2M1) variables
     WOQ_INT4_BATCH_RANGE,
     WOQ_INT4_OUT_FEATURES_OPT,
     WOQ_INT4_GROUP_SIZE_OPT,
     WOQ_INT4_IN_FEATURES_MULT_OPT,
-    WOQ_INT4_BIAS_OPT,
     # group_matmul variables
     GROUP_MATMUL_NUM_EXPERTS,
     GROUP_MATMUL_M_VALUES,

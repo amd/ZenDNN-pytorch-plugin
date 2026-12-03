@@ -35,7 +35,7 @@ _TARGET_CLASS = "CompressedTensorsW8A8Int8MoEMethod"
 
 
 # --------------------------------------------------------------------------- #
-# Method patch (nested-handlers style, mirrors _moe_class.py). vLLM imports are
+# Method patch (nested-handlers style). vLLM imports are
 # local so this module stays importable before vLLM's layers exist.
 # --------------------------------------------------------------------------- #
 def _register_int8_moe_patches(mod) -> None:

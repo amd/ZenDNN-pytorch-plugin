@@ -14,8 +14,13 @@ The **zentorch vLLM plugin** integrates [zentorch](https://github.com/amd/ZenDNN
 
 The plugin uses vLLM's platform and general plugin entry points to:
 - Inject zentorch optimization passes into `torch.compile`
-- Route CPU RMSNorm and fused-MoE through ZenDNN kernels
+- Route CPU RMSNorm through ZenDNN kernels
 - Route CompressedTensors W8A8 (incl. gpt-oss / Mixtral per-expert checkpoints) through the zentorch int8 MoE kernel
+
+> **Note:** TorchAO quantization is not supported for LLM inference through this
+> plugin. TorchAO is used exclusively for RecSys model quantization (e.g.
+> DLRMv2/DLRMv3); see [examples/quantization/torchao/DLRM-v2](../../../../../examples/quantization/torchao/DLRM-v2). LLM models should be
+> quantized with [LLM Compressor](https://github.com/vllm-project/llm-compressor).
 
 ---
 
@@ -35,21 +40,12 @@ The plugin uses vLLM's platform and general plugin entry points to:
 | vLLM | 0.33.0 – 0.34.0 | Validated releases (`VLLM_MIN_VERSION`–`VLLM_MAX_VERSION`). Older releases, pre-releases and newer, unvalidated patches (e.g. 0.34.1) are rejected; the plugin falls back to the stock CPU platform. |
 | Python | 3.12 | |
 | PyTorch | 2.14.0 | Auto-installed by vLLM 0.33 and 0.34 (`torch==2.14.0+cpu`); the plugin accepts any PyTorch 2.14.x. |
-| TorchAO | 0.17.0 | Required for TorchAO quantized model paths; the plugin skips TorchAO patches when the package is absent. Pin to the version that produced the checkpoint (see note below). |
 
 > **Note:** This plugin supports only vLLM 0.33.0 and 0.34.0 on PyTorch 2.14. vLLM 0.x is
 > not semver-stable, so newer patch releases are rejected until validated and
 > `VLLM_MAX_VERSION` is bumped. Support for vLLM 0.27–0.32 (PyTorch 2.13) and the
 > patches only those releases needed has been removed now that vLLM 0.33 does the
 > same natively.
-
-> **TorchAO version pin:** A TorchAO checkpoint must be loaded with the TorchAO
-> version that serialized it, because the stored quant config references TorchAO
-> classes by name. For example `amd/gpt-oss-20b-BF16-da8w8-torchao-v0.17.0` was
-> produced with TorchAO 0.17.0 and its config references `PlainLayout`, which
-> TorchAO 0.18.0 removed — loading it under 0.18.0 fails with
-> `ValidationError: Failed to find class PlainLayout`. Install the matching
-> version (`pip install "torchao==0.17.0"`) for these checkpoints.
 
 ---
 
@@ -70,7 +66,7 @@ When both vLLM and the `zentorch` package are installed, vLLM automatically dete
 │  └── Injects zentorch.optimize_pass for ZenDNN kernels      │
 ├─────────────────────────────────────────────────────────────┤
 │  Monkey Patches (applied early)                             │
-│  ├── RMSNorm / TorchAO & fused MoE → zentorch kernels       │
+│  ├── FusedMLP, SDPA, GDN, sampling warmup                   │
 │  ├── CompressedTensors W8A8 MoE → zentorch int8 MoE         │
 │  └── DA8W8 linear → load-time weight prepack                │
 ├─────────────────────────────────────────────────────────────┤

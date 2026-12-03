@@ -5,7 +5,6 @@
 
 from importlib.util import find_spec
 from importlib.metadata import version
-import logging
 import torch
 import subprocess
 import sys
@@ -74,10 +73,6 @@ if __name__ == "__main__":
         "2.14.1": "torchao==0.17.0",
         "2.15.0": "torchao==0.17.0",
     }
-
-    logging.warning(
-        "TorchAO support is deprecated in this release and will be removed in the next release."
-    )
 
     if find_spec("torchao") is not None:
         if torch_version not in torchao_compatibility:

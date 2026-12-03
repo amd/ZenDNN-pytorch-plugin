@@ -916,7 +916,7 @@ void zentorch_fused_moe(torch::stable::Tensor &output,
       "(apply_router_weight_on_input=True) "
       "at single-token decode (T=1). Use the standard vLLM cpu_fused_moe "
       "path "
-      "for this configuration, or unset ZENTORCH_FUSED_MOE.");
+      "for this configuration.");
 
   // ---------------------- Phase 2: build weight & bias slices ---------------
   // Weight contract with zentorch_group_matmul_out_impl: w13 / w2 lists are
