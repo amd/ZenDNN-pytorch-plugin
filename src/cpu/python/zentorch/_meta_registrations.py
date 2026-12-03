@@ -1423,6 +1423,57 @@ def meta_gdn_rms_norm_gated(
     return x.new_empty(x.size())
 
 
+@register_meta("zentorch_gdn_core", "out")
+def meta_zentorch_gdn_core_out(
+    mixed_qkv,
+    b,
+    a,
+    A_log,
+    dt_bias,
+    conv_weight,
+    conv_bias,
+    conv_state,
+    ssm_state,
+    state_indices,
+    query_start_loc,
+    has_initial_state,
+    num_decodes,
+    num_prefills,
+    num_k_heads,
+    head_k_dim,
+    silu=True,
+    pad_slot_id=-1,
+    z=None,
+    norm_weight=None,
+    norm_eps=1e-6,
+    norm_gate="silu",
+    zentorch_op_name="zentorch::zentorch_gdn_core",
+    out=None,
+):
+    return
+
+
+@register_meta("zentorch_gdn_rule", "out")
+def meta_zentorch_gdn_rule_out(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    ssm_state,
+    state_indices,
+    query_start_loc,
+    has_initial_state,
+    use_qk_l2norm=True,
+    scale=0.0,
+    update_state=True,
+    pad_slot_id=-1,
+    zentorch_op_name="zentorch::zentorch_gdn_rule",
+    out=None,
+):
+    return
+
+
 @register_meta("gdn_chunk_gated_delta_rule_fwd")
 def meta_gdn_chunk_gated_delta_rule_fwd(
     q,

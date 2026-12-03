@@ -3,13 +3,29 @@
 # All rights reserved.
 # ****************************************************************************
 
-"""Override ``QwenGatedDeltaNetAttention.forward_cpu`` with the fp16 zentorch
-path.
+"""Override ``QwenGatedDeltaNetAttention.forward_cpu`` so that the GDN core
+and the gated RMSNorm of a layer run in one ZenDNN ``gdn`` call, for bf16 and
+fp16 activations alike.
 
-The override is dtype-aware: fp16 activations run the zentorch ``gdn_*``
-kernels (vLLM's native CPU GDN path only supports bf16), while bf16 / fp32
-fall straight through to vLLM's native ``forward_cpu``. Enabled by default;
-set ``ZENTORCH_GDN=0`` to keep the native path for every dtype.
+``forward_cpu_zen`` keeps vLLM's projections and ``out_proj`` and hands
+everything between them (conv1d, gating, delta rule, gated RMSNorm) to the
+opaque op ``gdn_attention_core_norm_cpu``. The op picks the kernels per layer
+at its first step, because vLLM binds ``layer.kv_cache`` only after the compile
+run and what ZenDNN takes depends on the cache:
+
+- ZenDNN runs the core (``zentorch_gdn_core``) when the conv weight and state
+  hold the activation type and the conv state keeps W - 1 taps (no
+  speculative decoding), and either its native kernels cover the layer or the
+  activations are fp16: ZenDNN then runs its reference kernel, as vLLM's CPU
+  core runs fp16 only through triton-cpu. The gated RMSNorm runs in the same
+  call when it is vLLM's norm-before-gate ``RMSNormGated`` over one head, else
+  ``layer.norm`` follows.
+- Other layers run vLLM's CPU core (its speculative path included), then
+  ``layer.norm``.
+
+fp32 activations, and bf16 ones on a CPU where ZenDNN's native GDN kernels do
+not run, keep vLLM's ``forward_cpu``. Enabled by default; set
+``ZENTORCH_GDN=0`` to keep vLLM's ``forward_cpu`` for every dtype.
 
 vLLM mamba / FLA submodules are imported lazily, after the deferred import
 hook fires, so loading this module during plugin registration stays side-effect
@@ -47,10 +63,16 @@ __all__ = ["_apply_gdn_patch"]
 # __init__'s ``self._forward_method = self.forward_cpu`` binds the override.
 _TARGET_MODULE = "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"
 
-NULL_BLOCK_ID: int = 0
 PAD_SLOT_ID: int = -1
 
 _CORE_OP_REGISTERED = False
+
+# Whether this CPU runs ZenDNN's native GDN kernels; decided once by
+# _apply_gdn_patch.
+_zendnn_native = False
+
+_FLOAT_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
+_SSM_STATE_DTYPES = (torch.float32, torch.bfloat16)
 
 
 def _gdn_enabled() -> bool:
@@ -59,11 +81,11 @@ def _gdn_enabled() -> bool:
 
 
 def _conv_weights(layer) -> torch.Tensor:
-    """Return the plain ``(dim, width)`` conv weight for the zentorch kernels.
+    """Return the plain ``(dim, width)`` conv weight for ZenDNN.
 
-    On AMX builds vLLM VNNI-packs ``conv1d.weight`` in place at load time (only
-    usable by its AMX kernel) and stashes the un-packed copy; prefer that when
-    present. AMD EPYC has no AMX, so the ``.view`` path is the common case.
+    On CPUs with AVX512-BF16 (or Arm BF16) vLLM packs ``conv1d.weight`` in
+    place at load time for its own kernel and stashes the un-packed copy;
+    prefer that when present.
     """
     unpacked = getattr(layer.conv1d, "_cpu_unpacked_conv_weight", None)
     if unpacked is not None:
@@ -72,21 +94,10 @@ def _conv_weights(layer) -> torch.Tensor:
     return w.view(w.size(0), w.size(2))
 
 
-def _gdn_attention_core_cpu(
-    mixed_qkv: torch.Tensor,
-    b: torch.Tensor,
-    a: torch.Tensor,
-    core_attn_out: torch.Tensor,
-    layer_name: _vllm_torch_utils.LayerNameType,
-) -> None:
-    """Core GDN attention (conv1d + gated delta rule) via zentorch fp16 ops.
-
-    Registered as an opaque custom op so torch.compile treats it as a single
-    external call and never specialises on the per-step integer fields of
-    ``attn_metadata`` (num_decodes / num_prefills / token counts).
-    """
+def _gdn_layer_metadata(layer_name):
+    """The GDN layer and its metadata for this step, or None when the step
+    has nothing to compute (profiling run, no tokens)."""
     from vllm.forward_context import get_forward_context
-    from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
     layer_name = _vllm_torch_utils._resolve_layer_name(layer_name)
@@ -97,7 +108,7 @@ def _gdn_attention_core_cpu(
     if isinstance(attn_metadata, dict):
         attn_metadata = attn_metadata.get(layer.prefix)
     if attn_metadata is None:
-        return
+        return None
     if not isinstance(attn_metadata, GDNAttentionMetadata):
         raise TypeError(
             "attn_metadata must be GDNAttentionMetadata; got "
@@ -105,194 +116,82 @@ def _gdn_attention_core_cpu(
         )
 
     if attn_metadata.num_actual_tokens == 0:
-        return
+        return None
+    return layer, attn_metadata
 
-    # Explicit runtime checks (not ``assert``) so they survive ``python -O``.
+
+def _check_nonspec(attn_metadata) -> None:
+    """The non-speculative batch ``zentorch_gdn_core`` takes.
+
+    Explicit runtime checks (not ``assert``) so they survive ``python -O``.
+    """
     if (
         attn_metadata.spec_sequence_masks is not None
         or attn_metadata.num_accepted_tokens is not None
     ):
         raise NotImplementedError(
-            "speculative decode is not supported in the zentorch fp16 CPU GDN "
-            "attention path."
+            "speculative decode is not supported by the ZenDNN CPU GDN core."
         )
-
-    state_indices_tensor = attn_metadata.non_spec_state_indices_tensor
-    query_start_loc = attn_metadata.non_spec_query_start_loc
-    has_initial_state = attn_metadata.has_initial_state
-    if state_indices_tensor is None:
+    if attn_metadata.non_spec_state_indices_tensor is None:
         raise RuntimeError(
             "attn_metadata.non_spec_state_indices_tensor must not be None"
         )
-    if query_start_loc is None:
+    if attn_metadata.non_spec_query_start_loc is None:
         raise RuntimeError(
             "attn_metadata.non_spec_query_start_loc must not be None"
         )
 
-    layer_kv_cache = layer.kv_cache
-    # conv-state kernels expect the DS layout (num_slots, dim, state_len).
-    conv_state = (
-        layer_kv_cache[0]
-        if is_conv_state_dim_first()
-        else layer_kv_cache[0].transpose(-1, -2)
-    )
-    # zentorch gdn ops consume the raw (num_slots, num_v_heads, v_dim, k_dim)
-    # ssm-state pool directly (see test_fused_recurrent_..._packed_decode); do
-    # NOT apply vLLM's k_dim/v_dim view swap, which targets its own FLA kernels.
-    ssm_state = layer_kv_cache[1]
 
-    num_decodes = attn_metadata.num_decodes
-    num_decode_tokens = attn_metadata.num_decode_tokens
-    num_prefills = attn_metadata.num_prefills
-    num_prefill_tokens = attn_metadata.num_prefill_tokens
-
-    conv_weights = _conv_weights(layer)
-    activation_str = layer.activation if layer.activation is not None else ""
-
-    mixed_qkv = mixed_qkv.contiguous()
-    a = a.contiguous()
-    b = b.contiguous()
-
-    if num_decodes > 0:
-        decode_mixed_qkv = mixed_qkv[:num_decode_tokens]
-        decode_b = b[:num_decode_tokens]
-        decode_a = a[:num_decode_tokens]
-        decode_state_indices = state_indices_tensor[:num_decodes]
-
-        decode_mixed_qkv = torch.ops.zentorch.gdn_causal_conv1d_update(
-            decode_mixed_qkv,
-            conv_state,
-            conv_weights,
-            layer.conv1d.bias,
-            activation_str,
-            decode_state_indices,
-            NULL_BLOCK_ID,
-            PAD_SLOT_ID,
-        )
-
-        out_buf = core_attn_out[:num_decode_tokens].unsqueeze(1)
-        torch.ops.zentorch.gdn_fused_recurrent_gated_delta_rule_packed_decode(
-            decode_mixed_qkv,
-            decode_a,
-            decode_b,
-            layer.A_log,
-            layer.dt_bias,
-            layer.head_k_dim ** -0.5,
-            ssm_state,
-            out_buf,
-            decode_state_indices,
-            True,
-        )
-
-    if num_prefills > 0:
-        if has_initial_state is None:
-            raise RuntimeError(
-                "attn_metadata.has_initial_state must not be None when "
-                "num_prefills > 0"
-            )
-
-        prefill_token_start = num_decode_tokens
-        prefill_token_end = prefill_token_start + num_prefill_tokens
-        prefill_mixed_qkv = mixed_qkv[prefill_token_start:prefill_token_end]
-        prefill_b = b[prefill_token_start:prefill_token_end]
-        prefill_a = a[prefill_token_start:prefill_token_end]
-        prefill_state_indices = state_indices_tensor[
-            num_decodes : num_decodes + num_prefills
-        ]
-        prefill_query_start_loc = (
-            query_start_loc[num_decodes : num_decodes + num_prefills + 1]
-            - num_decode_tokens
-        )
-        prefill_has_initial_state = has_initial_state[
-            num_decodes : num_decodes + num_prefills
-        ]
-
-        prefill_mixed_qkv_t = prefill_mixed_qkv.transpose(0, 1)
-        prefill_mixed_qkv = torch.ops.zentorch.gdn_causal_conv1d_fn(
-            prefill_mixed_qkv_t,
-            conv_weights,
-            layer.conv1d.bias,
-            conv_state,
-            prefill_query_start_loc,
-            prefill_state_indices,
-            prefill_has_initial_state,
-            activation_str,
-            PAD_SLOT_ID,
-        ).transpose(0, 1)
-
-        (
-            query,
-            key,
-            value,
-            g,
-            beta,
-        ) = torch.ops.zentorch.gdn_fused_post_conv_prep(
-            prefill_mixed_qkv,
-            prefill_a,
-            prefill_b,
-            layer.A_log,
-            layer.dt_bias,
-            layer.num_k_heads // layer.tp_size,
-            layer.head_k_dim,
-            layer.head_v_dim,
-            True,
-            False,
-        )
-        query = query.unsqueeze(0)
-        key = key.unsqueeze(0)
-        value = value.unsqueeze(0)
-        g = g.unsqueeze(0)
-        beta = beta.unsqueeze(0)
-
-        # Recompute the FLA chunk metadata locally from the prefill-only
-        # cu_seqlens derived above, using the same helpers vLLM uses. Keeps the
-        # zentorch GDN path independent of how vLLM rebases the metadata's
-        # chunk_indices / chunk_offsets across versions.
-        from vllm.third_party.flash_linear_attention.ops.index import (
-            prepare_chunk_indices,
-            prepare_chunk_offsets,
-        )
-        from vllm.third_party.flash_linear_attention.ops.utils import (
-            FLA_CHUNK_SIZE,
-        )
-
-        prefill_chunk_indices = prepare_chunk_indices(
-            prefill_query_start_loc, FLA_CHUNK_SIZE
-        )
-        prefill_chunk_offsets = prepare_chunk_offsets(
-            prefill_query_start_loc, FLA_CHUNK_SIZE
-        )
-
-        initial_state = ssm_state[prefill_state_indices].contiguous()
-        initial_state[~prefill_has_initial_state, ...] = 0
-        o, last_recurrent_state = (
-            torch.ops.zentorch.gdn_chunk_gated_delta_rule_fwd(
-                query,
-                key,
-                value,
-                g,
-                beta,
-                float(layer.head_k_dim ** -0.5),
-                initial_state,
-                True,
-                FLA_CHUNK_SIZE,
-                prefill_query_start_loc,
-                prefill_chunk_indices,
-                prefill_chunk_offsets,
-            )
-        )
-        o = o.to(query.dtype)
-
-        ssm_state[prefill_state_indices] = last_recurrent_state.to(
-            ssm_state.dtype
-        )
-        core_attn_out[prefill_token_start:prefill_token_end] = o.squeeze(0)
-
-
-def _gdn_attention_core_cpu_fake(
+def _gdn_attention_core_norm_cpu(
     mixed_qkv: torch.Tensor,
     b: torch.Tensor,
     a: torch.Tensor,
+    z: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    layer_name: _vllm_torch_utils.LayerNameType,
+) -> None:
+    """GDN core followed by the layer's gated RMSNorm, written to
+    ``core_attn_out``.
+
+    Where ZenDNN runs the core and the norm fits it, one ``gdn`` call runs
+    both: a bf16 core output is rounded to bf16 before the norm, as the
+    unfused pair does, and an fp16 one stays fp32 through it. Otherwise
+    ``layer.norm`` follows the core, ZenDNN's or vLLM's. Rows the core does
+    not write stay zero, and the norm keeps them zero.
+
+    Registered as an opaque custom op so torch.compile treats it as a single
+    external call and never specialises on the per-step integer fields of
+    ``attn_metadata`` (num_decodes / num_prefills / token counts).
+    """
+    found = _gdn_layer_metadata(layer_name)
+    if found is None:
+        return
+    layer, attn_metadata = found
+    on_zendnn, fused_norm = _layer_route(layer, mixed_qkv.dtype)
+    if on_zendnn:
+        _zendnn_core(
+            layer,
+            attn_metadata,
+            mixed_qkv,
+            b,
+            a,
+            core_attn_out,
+            z=z if fused_norm else None,
+        )
+        if fused_norm:
+            return
+    else:
+        torch.ops.vllm.cpu_gdn_attention_core(
+            mixed_qkv, b, a, core_attn_out, layer_name
+        )
+    core_attn_out.copy_(layer.norm(core_attn_out, z))
+
+
+def _gdn_attention_core_norm_cpu_fake(
+    mixed_qkv: torch.Tensor,
+    b: torch.Tensor,
+    a: torch.Tensor,
+    z: torch.Tensor,
     core_attn_out: torch.Tensor,
     layer_name: _vllm_torch_utils.LayerNameType,
 ) -> None:
@@ -300,10 +199,10 @@ def _gdn_attention_core_cpu_fake(
 
 
 def _register_core_op() -> None:
-    """Register ``torch.ops.zentorch.gdn_attention_core_cpu`` (idempotent)."""
+    """Register ``torch.ops.zentorch.gdn_attention_core_norm_cpu`` (idempotent)."""
     global _CORE_OP_REGISTERED
     if _CORE_OP_REGISTERED or hasattr(
-        torch.ops.zentorch, "gdn_attention_core_cpu"
+        torch.ops.zentorch, "gdn_attention_core_norm_cpu"
     ):
         _CORE_OP_REGISTERED = True
         return
@@ -311,15 +210,15 @@ def _register_core_op() -> None:
     from torch.library import Library
 
     # A FRAGMENT of the C++-defined "zentorch" library so the op lives in the
-    # zentorch namespace alongside the gdn_* kernels it dispatches to. Kept at
+    # zentorch namespace alongside the kernels it dispatches to. Kept at
     # module scope: the op's lifetime is tied to this Library object.
     global _zentorch_lib
     _zentorch_lib = Library("zentorch", "FRAGMENT")
     _vllm_torch_utils.direct_register_custom_op(
-        op_name="gdn_attention_core_cpu",
-        op_func=_gdn_attention_core_cpu,
+        op_name="gdn_attention_core_norm_cpu",
+        op_func=_gdn_attention_core_norm_cpu,
         mutates_args=["core_attn_out"],
-        fake_impl=_gdn_attention_core_cpu_fake,
+        fake_impl=_gdn_attention_core_norm_cpu_fake,
         target_lib=_zentorch_lib,
     )
     _CORE_OP_REGISTERED = True
@@ -328,21 +227,23 @@ def _register_core_op() -> None:
 def forward_cpu_zen(
     self, hidden_states: torch.Tensor, output: torch.Tensor | None = None
 ) -> torch.Tensor | None:
-    """Drop-in ``QwenGatedDeltaNetAttention.forward_cpu`` with an fp16 fast path.
+    """Drop-in ``QwenGatedDeltaNetAttention.forward_cpu``: vLLM's projections
+    and ``out_proj`` around ``gdn_attention_core_norm_cpu``, which runs the core
+    and the gated RMSNorm.
 
-    - **fp16 activations:** run the core GDN attention through the zentorch
-      ``gdn_*`` kernels (vLLM's native CPU path only supports bf16).
-    - **anything else (bf16 / fp32):** delegate to the original native
-      ``forward_cpu`` unchanged.
+    fp16 always takes it, bf16 when ZenDNN's native GDN kernels run on this
+    CPU; fp32, and bf16 otherwise, delegate to vLLM's ``forward_cpu``
+    unchanged.
     """
-    if hidden_states.dtype != torch.float16:
-        # Native path (bf16 / fp32) -- saved on the class by the patcher.
+    dtype = hidden_states.dtype
+    if dtype != torch.float16 and not (dtype == torch.bfloat16 and _zendnn_native):
+        # vLLM's own forward_cpu, saved on the class by the patcher.
         return type(self)._zentorch_orig_forward_cpu(self, hidden_states)
 
     # Explicit runtime check (not ``assert``) so it survives ``python -O``.
     if hasattr(self, "in_proj_qkv"):
         raise NotImplementedError(
-            "LoRA is not supported on the zentorch fp16 CPU GDN attention path."
+            "LoRA is not supported on the zentorch CPU GDN attention path."
         )
 
     mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
@@ -370,25 +271,14 @@ def forward_cpu_zen(
         device=hidden_states.device,
     )
 
-    torch.ops.zentorch.gdn_attention_core_cpu(
+    torch.ops.zentorch.gdn_attention_core_norm_cpu(
         mixed_qkv,
         b,
         a,
+        z.reshape(core_attn_out.shape),
         core_attn_out,
         _vllm_torch_utils._encode_layer_name(self.prefix),
     )
-
-    z_shape_og = z.shape
-    core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
-    z = z.reshape(-1, z.shape[-1])
-    core_attn_out = torch.ops.zentorch.gdn_rms_norm_gated(
-        core_attn_out,
-        self.norm.weight,
-        z,
-        self.norm.eps,
-        getattr(self.norm, "activation", "swish"),
-    )
-    core_attn_out = core_attn_out.reshape(z_shape_og)
     core_attn_out = core_attn_out.flatten(-2)  # ... h d -> ... (h d)
 
     out, _ = self.out_proj(core_attn_out)
@@ -428,16 +318,160 @@ def _do_patch_gdn() -> bool:
     QwenGatedDeltaNetAttention._zentorch_gdn_patched = True
     logger.info(
         "[zentorch] Patched QwenGatedDeltaNetAttention.forward_cpu "
-        "-> forward_cpu_zen (fp16 GDN fast path; bf16/fp32 stay native)"
+        "-> forward_cpu_zen (%s)",
+        "bf16 and fp16 GDN core and gated norm on ZenDNN gdn"
+        if _zendnn_native
+        else "fp16 GDN core and gated norm on ZenDNN gdn; bf16 / fp32 stay native",
     )
     return True
+
+
+def _zendnn_native_cpu() -> bool:
+    """Whether ZenDNN's native GDN kernels (AVX512-F/BW/VL and AVX512-BF16)
+    run on this CPU. Without them bf16 layers keep vLLM's ``forward_cpu``,
+    which is faster than ZenDNN's reference kernel."""
+    if torch.ops.zentorch.zentorch_gdn_native_supported():
+        return True
+    logger.info(
+        "[zentorch] ZenDNN's native GDN kernels need AVX512-F/BW/VL and "
+        "AVX512-BF16: bf16 GDN layers stay on vLLM's forward_cpu, fp16 ones "
+        "run ZenDNN's reference kernel"
+    )
+    return False
+
+
+def _conv_state_len(layer) -> int:
+    """Taps the conv-state pool keeps per slot: W - 1, or more when vLLM
+    widens it for speculative decoding."""
+    from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+
+    conv = layer.kv_cache[0]
+    return conv.size(-1) if is_conv_state_dim_first() else conv.size(-2)
+
+
+def _layer_route(layer, dtype: torch.dtype) -> tuple[bool, bool]:
+    """Whether ZenDNN runs the core of ``layer`` with ``dtype`` activations, and
+    whether its gated RMSNorm runs in the same call; decided at the layer's
+    first step in that dtype and cached on it.
+
+    ZenDNN takes a layer whose conv weight and state hold the activation type,
+    whose conv state is exactly W - 1 taps wide (no speculative decoding),
+    whose SSM state is f32 or bf16 and whose A_log and dt_bias are f32, bf16
+    or f16. It runs bf16 where its native kernels cover the shape (vLLM's
+    core is faster than its reference kernel) and fp16 wherever it takes the
+    layer. The norm fuses when it is vLLM's norm-before-gate RMSNormGated over
+    one head.
+    """
+    routes = getattr(layer, "_zentorch_gdn_route", None)
+    if routes is None:
+        routes = layer._zentorch_gdn_route = {}
+    route = routes.get(dtype)
+    if route is not None:
+        return route
+    w = _conv_weights(layer)
+    bias = layer.conv1d.bias
+    norm = layer.norm
+    width = w.size(-1)
+    takes = (
+        w.dtype == dtype
+        and (bias is None or bias.dtype == dtype)
+        and layer.kv_cache[0].dtype == dtype
+        and _conv_state_len(layer) == width - 1
+        and layer.kv_cache[1].dtype in _SSM_STATE_DTYPES
+        and layer.A_log.dtype in _FLOAT_DTYPES
+        and layer.dt_bias.dtype in _FLOAT_DTYPES
+    )
+    native = takes and bool(
+        torch.ops.zentorch.zentorch_gdn_native_supported(
+            layer.num_k_heads // layer.tp_size,
+            layer.num_v_heads // layer.tp_size,
+            layer.head_k_dim,
+            layer.head_v_dim,
+            width,
+        )
+    )
+    on_zendnn = native or (takes and dtype == torch.float16)
+    fused_norm = (
+        on_zendnn
+        and norm.norm_before_gate
+        and norm.group_size in (None, layer.head_v_dim)
+        and norm.activation in ("silu", "swish", "sigmoid")
+    )
+    route = routes[dtype] = (on_zendnn, fused_norm)
+    if not (native and fused_norm):
+        if native:
+            core = "ZenDNN's native kernels"
+        elif on_zendnn:
+            core = "ZenDNN's reference kernel"
+        else:
+            core = "vLLM's CPU core"
+        logger.info(
+            "[zentorch] GDN layer %s (%s): core on %s, gated norm %s",
+            getattr(layer, "prefix", "?"),
+            dtype,
+            core,
+            "fused" if fused_norm else "by layer.norm",
+        )
+    return route
+
+
+def _zendnn_core(
+    layer,
+    attn_metadata,
+    mixed_qkv: torch.Tensor,
+    b: torch.Tensor,
+    a: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    *,
+    z: torch.Tensor | None,
+) -> None:
+    """The non-speculative GDN core of one step in one ZenDNN ``gdn`` call,
+    with ``layer.norm`` (gated RMSNorm) fused when ``z`` is given."""
+    from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+
+    _check_nonspec(attn_metadata)
+    conv_state = layer.kv_cache[0]
+    if is_conv_state_dim_first():
+        conv_state = conv_state.transpose(-1, -2)  # view as (slots, width-1, dim)
+    norm = (
+        {}
+        if z is None
+        else {
+            "z": z,
+            "norm_weight": layer.norm.weight,
+            "norm_eps": layer.norm.eps,
+            "norm_gate": layer.norm.activation,
+        }
+    )
+    torch.ops.zentorch.zentorch_gdn_core.out(
+        mixed_qkv,
+        b,
+        a,
+        layer.A_log,
+        layer.dt_bias,
+        _conv_weights(layer),
+        layer.conv1d.bias,
+        conv_state,
+        layer.kv_cache[1],
+        attn_metadata.non_spec_state_indices_tensor,
+        attn_metadata.non_spec_query_start_loc,
+        attn_metadata.has_initial_state,
+        num_decodes=attn_metadata.num_decodes,
+        num_prefills=attn_metadata.num_prefills,
+        num_k_heads=layer.num_k_heads // layer.tp_size,
+        head_k_dim=layer.head_k_dim,
+        silu=layer.activation == "silu",
+        pad_slot_id=PAD_SLOT_ID,
+        **norm,
+        out=core_attn_out,
+    )
 
 
 def _apply_gdn_patch() -> bool:
     """Opt out with ZENTORCH_GDN=0 to keep vLLM's native CPU GDN attention."""
     if not _gdn_enabled():
-        logger.debug(
-            "[zentorch] GDN patch disabled (set ZENTORCH_GDN=0 to disable)"
-        )
+        logger.debug("[zentorch] GDN patch disabled (ZENTORCH_GDN=0)")
         return False
+    global _zendnn_native
+    _zendnn_native = _zendnn_native_cpu()
     return patch_now_or_on_import(_TARGET_MODULE, _do_patch_gdn)

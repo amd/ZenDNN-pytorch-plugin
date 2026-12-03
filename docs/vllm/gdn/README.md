@@ -1,9 +1,12 @@
 # Gated Delta Net (GDN) on CPU
 
-Hand-written C++ kernels and a vLLM `forward_cpu` override that let
-GatedDeltaNet models (Qwen3-Next, Qwen3.5, Qwen3-Next-A22B, …) run
-end-to-end on CPU through vLLM with parity-level accuracy and a
-measurable throughput improvement over upstream's reference CPU path.
+A vLLM `forward_cpu` override runs the GatedDeltaNet layers of Qwen3-Next,
+Qwen3.5 and Qwen3.6 on ZenDNN's LowOHA `gdn` operator (`gdn_direct`) through
+`zentorch_gdn_core.out`. `zentorch_gdn_rule.out` serves the
+`chunk_gated_delta_rule` kernel slot of runtimes that convolve q / k / v
+themselves, such as vllm-srun.
+The hand-written fp16 `gdn_*` kernels described below are still registered,
+but the override no longer calls them.
 
 ## Documentation layout
 
@@ -16,6 +19,7 @@ measurable throughput improvement over upstream's reference CPU path.
 
 | Path | Contents |
 |---|---|
+| `src/cpu/cpp/Gdn_zendnn.cpp` | `zentorch_gdn_core.out`, `zentorch_gdn_rule.out` and `zentorch_gdn_native_supported` on ZenDNN's `gdn_direct`, with their meta functions in `_meta_registrations.py`. The index tensors (int32 `query_start_loc` and `state_indices`, bool `has_initial_state`) are checked on every call; shape, stride and dtype checks run with `ZENTORCH_ENABLE_CHECKS=1` |
 | `src/cpu/cpp/GDN_ops.cpp` | Single bindings file: forward decls + one `TORCH_LIBRARY_FRAGMENT` with all 14 `m.def` schemas + one `TORCH_LIBRARY_IMPL` with all 14 `m.impl` entries |
 | `src/cpu/cpp/kernels/layers/gdn/<OpName>.cpp` | 14 per-op kernel implementations (the C++ math); compiled into `libCPUkernels.a` with AVX-512 flags via `cmake/modules/FindCPUkernels.cmake` |
 | `src/cpu/python/zentorch/_meta_registrations.py` | `@register_meta` and `make_fallback` entries for every GDN op (Dynamo / FakeTensorMode / Inductor lowering) |
@@ -44,13 +48,26 @@ vLLM startup (in every process: driver / EngineCore / Worker)
                     │   then installs the class-method override:)
                     └── zentorch.vllm._gdn_patch._do_patch_gdn()
                         └── QwenGatedDeltaNetAttention.forward_cpu  ←  forward_cpu_zen
-                              (the CPU pipeline lives in `_gdn_patch.py` and
-                               dispatches to torch.ops.zentorch.gdn_*)
+                              (keeps vLLM's projections and out_proj and
+                               hands the core to torch.ops.zentorch.zentorch_gdn_core.out)
 ```
 
-At inference time, vLLM calls `GatedDeltaNetAttention.forward(...)` which
-on CPU now routes through `forward_cpu_zen`, which orchestrates the C++
-ops registered by `GDN_ops.cpp`.
+`forward_cpu_zen` hands everything between the projections and `out_proj` to
+the opaque op `gdn_attention_core_norm_cpu`, which picks each layer's kernels
+at its first step, once vLLM has bound the layer's cache:
+
+| Layer | Core | Gated RMSNorm |
+|---|---|---|
+| conv weight and state of the activation type, conv state `W - 1` taps wide, SSM state fp32 or bf16; bf16 with a shape ZenDNN's native kernels cover, or fp16 | `zentorch_gdn_core.out` (fp16 shapes the native kernels do not cover run ZenDNN's reference kernel) | in the same call when it is vLLM's norm-before-gate `RMSNormGated` over one head, else `layer.norm` |
+| any other, speculative decoding included | vLLM's `cpu_gdn_attention_core` | `layer.norm` |
+
+In the fused call a bf16 core output is rounded to bf16 before the norm, as
+`layer.norm` reads it after vLLM's core. An fp16 one stays fp32 through the
+norm: over a long prompt the readout can exceed fp16's range before the norm
+scales it back.
+
+fp32 activations, and bf16 ones on a CPU without ZenDNN's native GDN kernels,
+keep vLLM's `forward_cpu`. `ZENTORCH_GDN=0` keeps it for every dtype.
 
 ## Running the tests
 
@@ -68,7 +85,20 @@ python -m unittest test.unittests.op_tests.layers.gdn.test_chunk_local_cumsum -v
 python -m unittest \
     test.unittests.op_tests.layers.gdn.test_l2norm_fwd.Test_GDN_L2NormFwd.test_unit_norm_property \
     -v
+
+# The ZenDNN-backed ops, and the vLLM patch (needs vLLM installed)
+python -m unittest test/unittests/op_tests/layers/gdn/test_zentorch_gdn_core.py
+python -m unittest test/unittests/op_tests/layers/gdn/test_zentorch_gdn_rule.py
+python -m unittest test/unittests/vllm_tests/test_vllm_gdn_patch.py
+
+# The ops' shape, stride and dtype rejection tests
+ZENTORCH_ENABLE_CHECKS=1 python -m unittest \
+    test/unittests/op_tests/layers/gdn/test_zentorch_gdn_core.py \
+    test/unittests/op_tests/layers/gdn/test_zentorch_gdn_rule.py
 ```
+
+The cases named for ZenDNN's native kernels or their chunked prefill skip on
+a CPU those kernels do not cover (they need AVX512-F/BW/VL and AVX512-BF16).
 
 The `-t .` (top-level dir) in the `discover` form is required so the
 absolute imports (`from test.unittests.op_tests.layers.gdn...`) resolve.
