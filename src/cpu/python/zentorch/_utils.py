@@ -126,6 +126,21 @@ def is_valid_fp16(op_name, match):
     return True
 
 
+def zentorch_sdpa_supports_dtype(dtype: torch.dtype) -> bool:
+    """Dtype/ISA gate for zentorch_sdpa.
+
+    FP32 needs AVX-512. BF16 and FP16 need the matching ISA. Callers leave
+    every other dtype on the native attention path.
+    """
+    if dtype == torch.bfloat16:
+        return zentorch_device_supported("zentorch_is_bf16_supported")
+    if dtype == torch.float16:
+        return zentorch_device_supported("zentorch_is_fp16_supported")
+    if dtype == torch.float32:
+        return zentorch_device_supported("zentorch_is_avx512_supported")
+    return False
+
+
 def _zen_make_alibi_bias(alibi_slopes, dtype, seq_len):
     """Per-head ALiBi distance bias, without a causal triangle.
 

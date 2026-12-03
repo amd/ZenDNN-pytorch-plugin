@@ -10,12 +10,9 @@ import os
 
 import torch
 
-from zentorch._utils import zentorch_device_supported
+from zentorch._utils import zentorch_sdpa_supports_dtype  # noqa: F401
 
-__all__ = [
-    "zentorch_sdpa_enabled",
-    "zentorch_sdpa_supports_dtype",
-]
+__all__ = ["zentorch_sdpa_enabled", "zentorch_sdpa_supports_dtype"]
 
 
 def zentorch_sdpa_enabled(op_name: str = "zentorch_sdpa") -> bool:
@@ -23,19 +20,3 @@ def zentorch_sdpa_enabled(op_name: str = "zentorch_sdpa") -> bool:
     if os.environ.get("ZENTORCH_SDPA", "1") == "0":
         return False
     return hasattr(torch.ops.zentorch, op_name)
-
-
-def zentorch_sdpa_supports_dtype(dtype: torch.dtype) -> bool:
-    """Mirror of the dtype/ISA gate in zentorch_sdpa_common (Sdpa_ref.cpp).
-
-    Below that gate zentorch_sdpa falls back to the native ATen flash kernel,
-    which is what vLLM would have run anyway, so the replacement only adds the
-    wrapper cost.
-    """
-    if dtype == torch.bfloat16:
-        return zentorch_device_supported("zentorch_is_bf16_supported")
-    if dtype == torch.float16:
-        return zentorch_device_supported("zentorch_is_fp16_supported")
-    if dtype == torch.float32:
-        return zentorch_device_supported("zentorch_is_avx512_supported")
-    return False

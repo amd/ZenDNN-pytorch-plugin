@@ -16,7 +16,7 @@ from torch._inductor.pattern_matcher import (
 )
 from torch._inductor import config
 import functools
-from ._utils import counters, is_valid_fp16
+from ._utils import counters, is_valid_fp16, zentorch_sdpa_supports_dtype
 
 # import the custom logging module
 from ._logging import get_logger
@@ -324,6 +324,34 @@ def convolution_replacement(match, *args):
     match.replace_by_example(repl, [*args])
 
 
+def _sdpa_logsumexp_is_live(node):
+    """True when anything may read result 1 (logsumexp) of an SDPA call.
+
+    zentorch_sdpa allocates that tensor and never writes it. Flash-attention
+    backward reads it, so a joint forward/backward graph must keep the ATen op.
+
+    Only a getitem of index 0, or a getitem of index 1 with no users, proves the
+    result is unused. The tuple reaching the graph output, or any other
+    consumer, is treated as live because it may expose result 1.
+    """
+    for user in node.users:
+        if user.target is not operator.getitem or len(user.args) < 2:
+            return True
+        if user.args[1] != 0 and user.users:
+            return True
+    return False
+
+
+def can_use_zentorch_sdpa(match):
+    """Dtype/ISA gate plus a dead-logsumexp check. Anything else stays on ATen."""
+    if _sdpa_logsumexp_is_live(match.output_node()):
+        return False
+    dtype = match.args[0].meta["val"].dtype
+    return zentorch_sdpa_supports_dtype(dtype) and is_valid_fp16(
+        "zentorch_sdpa", match
+    )
+
+
 def replace_with_zentorch_ops(fx_graph):
     GraphTransformObserver = functools.partial(
         torch.fx.passes.graph_transform_observer.GraphTransformObserver,
@@ -346,7 +374,7 @@ def replace_with_zentorch_ops(fx_graph):
                     scale=KeywordArg("scale"),
                 ),
                 pass_dict=pass_pattern,
-                extra_check=functools.partial(is_valid_fp16, "zentorch_sdpa"),
+                extra_check=can_use_zentorch_sdpa,
             )
             def sdpa_replacement(
                 match: Match,
@@ -390,7 +418,7 @@ def replace_with_zentorch_ops(fx_graph):
                     scale=KeywordArg("scale"),
                 ),
                 pass_dict=pass_pattern,
-                extra_check=functools.partial(is_valid_fp16, "zentorch_sdpa"),
+                extra_check=can_use_zentorch_sdpa,
             )
             def sdpa_replacement_2(
                 match: Match,

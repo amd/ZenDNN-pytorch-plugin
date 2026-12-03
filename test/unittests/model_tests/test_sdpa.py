@@ -31,6 +31,7 @@ from unittest_utils import (  # noqa: 402
     gqa_head_config_opt,
     gqa_mask_type_opt,
     zentorch,
+    counters,
 )
 
 supported_dtypes = update_supported_dtypes(supported_dtypes, "zentorch_sdpa")
@@ -57,6 +58,7 @@ class Test_Sdpa_Model(SDPATestCase):
     @torch.inference_mode()
     def test_sdpa_model(self, dtype, mask_type, head_dim):
         reset_dynamo()
+        counters["zentorch"].clear()
         native_model = Custom_Model_Sdpa().eval()
         zentorch_model = Custom_Model_Sdpa().eval()
         zentorch_model = torch.compile(zentorch_model, backend="zentorch")
@@ -98,6 +100,85 @@ class Test_Sdpa_Model(SDPATestCase):
                 self.assertEqual(native_output, zentorch_output, atol=1e-2, rtol=1e-1)
             else:
                 self.assertEqual(native_output, zentorch_output, atol=1e-3, rtol=1e-2)
+            # One SDPA node in Custom_Model_Sdpa. It is replaced only where the
+            # hardware gate passes (e.g. fp32 needs AVX-512). A zero on
+            # supported hardware means the pattern stopped matching, which
+            # would also make the fp64 == 0 check pass.
+            from zentorch._utils import zentorch_sdpa_supports_dtype
+
+            self.assertEqual(
+                counters["zentorch"]["zentorch_sdpa"],
+                int(zentorch_sdpa_supports_dtype(getattr(torch, dtype))),
+            )
+
+    @torch.inference_mode()
+    def test_fp64_sdpa_stays_on_aten(self):
+        reset_dynamo()
+        counters["zentorch"].clear()
+        model = Custom_Model_Sdpa().eval()
+        compiled_model = torch.compile(model, backend="zentorch")
+        query = torch.randn(1, 2, 8, 16, dtype=torch.float64)
+        key = torch.randn(1, 2, 8, 16, dtype=torch.float64)
+        value = torch.randn(1, 2, 8, 16, dtype=torch.float64)
+        scale = 1 / math.sqrt(query.size(-1))
+
+        expected = model(query, key, value, None, scale)
+        actual = compiled_model(query, key, value, None, scale)
+
+        self.assertEqual(expected, actual)
+        self.assertEqual(counters["zentorch"]["zentorch_sdpa"], 0)
+
+    def test_live_logsumexp_stays_on_aten(self):
+        """zentorch_sdpa never writes logsumexp, so a read of it blocks replacement."""
+        import operator
+        from torch.fx import Graph
+        from zentorch._op_replacement import _sdpa_logsumexp_is_live
+
+        sdpa = torch.ops.aten._scaled_dot_product_flash_attention_for_cpu.default
+
+        def build(kind):
+            g = Graph()
+            q = g.placeholder("q")
+            node = g.call_function(sdpa, (q, q, q))
+            out = g.call_function(operator.getitem, (node, 0))
+            if kind == "dead":
+                g.call_function(operator.getitem, (node, 1))
+                g.output(out)
+            elif kind == "read":
+                g.output((out, g.call_function(operator.getitem, (node, 1))))
+            elif kind == "tuple_output":
+                g.output(node)
+            else:
+                g.output(out)
+            return node
+
+        self.assertFalse(_sdpa_logsumexp_is_live(build("only_output")))
+        self.assertFalse(_sdpa_logsumexp_is_live(build("dead")))
+        self.assertTrue(_sdpa_logsumexp_is_live(build("read")))
+        self.assertTrue(_sdpa_logsumexp_is_live(build("tuple_output")))
+
+    def test_sdpa_backward_matches_eager(self):
+        """Joint fwd/bwd reads logsumexp, so the call stays on ATen and grads match."""
+        reset_dynamo()
+        counters["zentorch"].clear()
+        model = Custom_Model_Sdpa()
+        compiled_model = torch.compile(model, backend="zentorch")
+        shape = (1, 2, 8, 16)
+        base = [torch.randn(*shape, dtype=torch.float32) for _ in range(3)]
+        scale = 1 / math.sqrt(shape[-1])
+
+        def run(fn):
+            q, k, v = (t.clone().requires_grad_() for t in base)
+            fn(q, k, v, None, scale).sum().backward()
+            return [t.grad for t in (q, k, v)]
+
+        expected = run(model)
+        actual = run(compiled_model)
+
+        for exp, act in zip(expected, actual, strict=True):
+            self.assertFalse(torch.isnan(act).any())
+            self.assertEqual(exp, act, atol=1e-4, rtol=1e-4)
+        self.assertEqual(counters["zentorch"]["zentorch_sdpa"], 0)
 
 
 def _make_gqa_tensors(
@@ -246,7 +327,7 @@ class Test_Sdpa_Out_Variant(Zentorch_TestCase):
         "contiguous": (2, (0, 1, 2, 3)),
         "packed_batch": (2, (0, 2, 1, 3)),  # vLLM dense: packed [tokens, H, D]
         "per_sequence": (1, (0, 2, 1, 3)),  # vLLM ragged: one sequence slice
-        "strided_head": (2, (0, 1, 3, 2)),  # head dim the kernels cannot store to
+        "strided_head": (2, (0, 1, 3, 2)),  # head dim stored through o_stride_d
     }
 
     def _sliding_window_mask(self, dtype):

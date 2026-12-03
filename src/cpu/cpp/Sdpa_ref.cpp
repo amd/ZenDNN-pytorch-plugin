@@ -10,38 +10,17 @@
 #include "EnvReader.hpp"
 #include "Memory.hpp"
 #include "Utils.hpp"
-#include "kernels/zen_cpukernels.hpp"
 
-#include <ATen/OpMathType.h>
+#include <c10/util/StringUtil.h>
 #include <cmath>
 #include <cstdint>
 #include <optional>
-#include <torch/csrc/inductor/aoti_torch/utils.h>
 #include <torch/csrc/stable/library.h>
 #include <torch/csrc/stable/ops.h>
 #include <tuple>
 #include <vector>
 
 namespace zentorch {
-
-// Full-lib only: the AVX-512 flash kernel and the native ATen fallback still
-// take at::Tensor. Bridge without copying storage (refcount bump only).
-inline at::Tensor to_aten(const torch::stable::Tensor &t) {
-  return *torch::aot_inductor::tensor_handle_to_tensor_pointer(t.get());
-}
-
-inline torch::stable::Tensor to_stable(const at::Tensor &t) {
-  return torch::stable::Tensor(
-      torch::aot_inductor::new_tensor_handle(at::Tensor(t)));
-}
-
-inline std::optional<at::Tensor>
-to_aten_optional(const std::optional<torch::stable::Tensor> &opt) {
-  if (opt.has_value() && opt->defined()) {
-    return to_aten(*opt);
-  }
-  return std::nullopt;
-}
 
 // Wrapper around zendnnl::lowoha::sdpa::sdpa_direct. Builds the sdpa_params
 // struct from the input tensors and invokes the direct kernel.
@@ -144,9 +123,9 @@ zentorch_scaled_dot_product_attention_impl(
   int64_t num_head = query.size(1);
 
   ZENTORCH_CHECK(
-      c10::isFloatingType(dtype),
+      dtype == c10::kFloat || dtype == c10::kBFloat16 || dtype == c10::kHalf,
       "zentorch_scaled_dot_product_attention_flash_attention: Expected data "
-      "type in FP32, FP64, BF16, FP16, but got ",
+      "type in FP32, BF16, FP16, but got ",
       dtype, " instead.");
   ZENTORCH_CHECK(
       query.dim() == 4 && key.dim() == 4 && value.dim() == 4,
@@ -161,7 +140,7 @@ zentorch_scaled_dot_product_attention_impl(
       "zentorch_scaled_dot_product_attention_flash_attention: Q/K/V should "
       "have the same head size");
   ZENTORCH_CHECK(!attn_mask.has_value() ||
-                     attn_mask->scalar_type() == at::kFloat ||
+                     attn_mask->scalar_type() == c10::kFloat ||
                      dtype == attn_mask->scalar_type(),
                  "zentorch_scaled_dot_product_attention_flash_attention: "
                  "Attention Mask should have the same data type as Query");
@@ -174,145 +153,55 @@ zentorch_scaled_dot_product_attention_impl(
                  "zentorch_sdpa.out: output should have the same data type as "
                  "Query, but got ",
                  output.scalar_type(), " instead.");
-  ZENTORCH_CHECK(
-      output.sizes().equals(query.sizes()),
-      "zentorch_sdpa.out: output should have the same shape as "
-      "Query, expected ",
-      c10::IntArrayRef(query.sizes().data(), query.sizes().size()), " but got ",
-      c10::IntArrayRef(output.sizes().data(), output.sizes().size()));
+  ZENTORCH_CHECK(output.sizes().equals(query.sizes()),
+                 "zentorch_sdpa.out: output should have the same shape as "
+                 "Query, expected [",
+                 c10::Join(", ", query.sizes()), "] but got [",
+                 c10::Join(", ", output.sizes()), "]");
   // Input validation for tensor types, shapes,attention mask and AVX512
   // support.
   bool is_dtype_supported =
-      (dtype == at::kBFloat16 && zendnn_bf16_device_check()) ||
-      (dtype == at::kHalf && zendnn_fp16_device_check()) ||
-      (dtype == at::kFloat && is_avx512_supported());
-  if (is_dtype_supported) {
-    // `output` may alias a caller-owned buffer (zentorch_sdpa.out), so the
-    // kernels have to store into it rather than into a temporary the caller
-    // never sees. They emit BSHD through stride(0/1/2), so a transposed view
-    // is all they need; only a strided head dim forces a staging copy, which
-    // is written back below.
-    torch::stable::Tensor caller_out = output;
-    output = torch::stable::transpose(output, 1, 2);
+      (dtype == c10::kBFloat16 && zendnn_bf16_device_check()) ||
+      (dtype == c10::kHalf && zendnn_fp16_device_check()) ||
+      (dtype == c10::kFloat && is_avx512_supported());
+  ZENTORCH_CHECK(
+      is_dtype_supported,
+      "zentorch_scaled_dot_product_attention_flash_attention: dtype ", dtype,
+      " is not supported on this hardware (FP32 requires AVX-512; BF16 and "
+      "FP16 require the matching ISA)");
+  // The kernel addresses the result as {B, S, H, D}. This view shares the
+  // caller's {B, H, S, D} storage, and the store goes through o_stride_d, so
+  // a non-unit head stride is written in place.
+  torch::stable::Tensor output_bshd = torch::stable::transpose(output, 1, 2);
 
-    const auto accumulate_dtype = at::toOpMathType(dtype);
-    torch::stable::Tensor logsumexp = torch::stable::new_empty(
-        query, {batchSize, qSize, num_head}, accumulate_dtype);
+  // FP32, BF16, and FP16 all accumulate in FP32. Avoid at::toOpMathType,
+  // whose default branch references an unstable ATen assert.
+  const auto accumulate_dtype = c10::kFloat;
+  torch::stable::Tensor logsumexp = torch::stable::new_empty(
+      query, {batchSize, qSize, num_head}, accumulate_dtype);
 
-    const int int_env_value =
-        EnvReader::getEnvVariableAsInt("ZENTORCH_USE_ZENDNN_SDPA");
-    const bool requires_lse =
-        at::GradMode::is_enabled() &&
-        (to_aten(query).requires_grad() || to_aten(key).requires_grad() ||
-         to_aten(value).requires_grad());
-
-    // Both downstream kernels (in-plugin AVX-512 flash and ZenDNN direct)
-    // consume the mask via vectorized loads on its innermost (KV) axis and
-    // require stride(-1) == 1. Normalize here for callers that do not
-    // satisfy this (e.g. T5 cross-attention); a no-op when already so.
-    if (attn_mask.has_value() && attn_mask->defined() &&
-        attn_mask->stride(attn_mask->dim() - 1) != 1) {
-      attn_mask = torch::stable::contiguous(*attn_mask);
-    }
-    const bool use_zendnnl_direct_sdpa = (int_env_value == 1) && !requires_lse;
-    // The in-plugin flash kernel has no window parameter. Rebuilding a dense
-    // mask here would put the S x S band back; reject instead.
-    ZENTORCH_CHECK(sliding_window_size <= 0 || use_zendnnl_direct_sdpa,
-                   "zentorch_sdpa: sliding_window_size > 0 requires the "
-                   "ZenDNN SDPA kernel (ZENTORCH_USE_ZENDNN_SDPA=1, "
-                   "inference only)");
-    if (use_zendnnl_direct_sdpa) {
-      // ZenDNN flash SDPA is inference-only and does not compute logsumexp.
-      // We bypass this path when autograd is engaged. A sliding window is a
-      // kernel parameter here, not an additive mask.
-      zendnnl_sdpa_direct_kernel(query, key, value, output, dropout_p,
-                                 is_causal, attn_mask, scale,
-                                 sliding_window_size);
-    } else {
-      torch::stable::Tensor output_contiguous =
-          torch::stable::contiguous(output);
-
-      std::optional<at::Tensor> attn_mask_aten = to_aten_optional(attn_mask);
-      at::Tensor output_contiguous_aten = to_aten(output_contiguous);
-      at::Tensor logsumexp_aten = to_aten(logsumexp);
-      at::Tensor query_aten = to_aten(query);
-      at::Tensor key_aten = to_aten(key);
-      at::Tensor value_aten = to_aten(value);
-
-      if (query.scalar_type() == at::kBFloat16) {
-        ZENTORCH_CHECK(!attn_mask.has_value() ||
-                           attn_mask->scalar_type() == at::kFloat ||
-                           attn_mask->scalar_type() == at::kBFloat16,
-                       "zentorch_scaled_dot_product_attention_flash_"
-                       "attention: Attention mask "
-                       "is supported for FP32 and BF16 dtype when the query "
-                       "is of type BF16");
-        // passing type as float when attention mask is None or float
-        if (!attn_mask.has_value() || attn_mask->scalar_type() == at::kFloat) {
-          flash_attention_kernel_impl_512<at::BFloat16, float>(
-              output_contiguous_aten, logsumexp_aten, query_aten, key_aten,
-              value_aten, dropout_p, is_causal, attn_mask_aten, scale);
-        } else {
-          flash_attention_kernel_impl_512<at::BFloat16, at::BFloat16>(
-              output_contiguous_aten, logsumexp_aten, query_aten, key_aten,
-              value_aten, dropout_p, is_causal, attn_mask_aten, scale);
-        }
-      } else if (query.scalar_type() == at::kHalf) {
-        ZENTORCH_CHECK(!attn_mask.has_value() ||
-                           attn_mask->scalar_type() == at::kFloat ||
-                           attn_mask->scalar_type() == at::kHalf,
-                       "zentorch_scaled_dot_product_attention_flash_"
-                       "attention: Attention mask "
-                       "is supported for FP32 and FP16 dtype when the query "
-                       "is of type FP16");
-        if (!attn_mask.has_value() || attn_mask->scalar_type() == at::kFloat) {
-          flash_attention_kernel_impl_512<at::Half, float>(
-              output_contiguous_aten, logsumexp_aten, query_aten, key_aten,
-              value_aten, dropout_p, is_causal, attn_mask_aten, scale);
-        } else {
-          flash_attention_kernel_impl_512<at::Half, at::Half>(
-              output_contiguous_aten, logsumexp_aten, query_aten, key_aten,
-              value_aten, dropout_p, is_causal, attn_mask_aten, scale);
-        }
-      } else {
-        ZENTORCH_CHECK(
-            !attn_mask.has_value() || attn_mask->scalar_type() == at::kFloat,
-            "zentorch_scaled_dot_product_attention_flash_"
-            "attention: Attention mask "
-            "is supported for FP32 dtype when the query is of type FP32");
-        flash_attention_kernel_impl_512<float, float>(
-            output_contiguous_aten, logsumexp_aten, query_aten, key_aten,
-            value_aten, dropout_p, is_causal, attn_mask_aten, scale);
-      }
-      if (!to_aten(output_contiguous).is_alias_of(to_aten(caller_out))) {
-        torch::stable::copy_(caller_out,
-                             torch::stable::transpose(output_contiguous, 1, 2));
-      }
-    }
-
-    logsumexp = torch::stable::transpose(logsumexp, 1, 2);
-
-    return std::make_tuple(std::move(caller_out), std::move(logsumexp));
-  } else {
-    // Dtype is not supported by the in-plugin kernels. ATen's CPU flash
-    // kernel has no sliding-window parameter.
-    ZENTORCH_CHECK(sliding_window_size <= 0,
-                   "zentorch_sdpa: sliding_window_size > 0 requires the "
-                   "ZenDNN SDPA kernel (ZENTORCH_USE_ZENDNN_SDPA=1, "
-                   "inference only)");
-    auto native_result = at::native::_scaled_dot_product_flash_attention_cpu(
-        to_aten(query), to_aten(key), to_aten(value), dropout_p, is_causal,
-        to_aten_optional(attn_mask), scale);
-    torch::stable::copy_(output, to_stable(std::get<0>(native_result)));
-    return std::make_tuple(output, to_stable(std::get<1>(native_result)));
+  // The kernel loads the mask on its innermost (KV) axis and requires
+  // stride(-1) == 1. Normalize here for callers that do not satisfy this
+  // (e.g. T5 cross-attention); a no-op when already so.
+  if (attn_mask.has_value() && attn_mask->defined() &&
+      attn_mask->stride(attn_mask->dim() - 1) != 1) {
+    attn_mask = torch::stable::contiguous(*attn_mask);
   }
+  // Inference kernel: it writes `output` and does not fill logsumexp. A
+  // sliding window is a kernel parameter, not an additive mask.
+  zendnnl_sdpa_direct_kernel(query, key, value, output_bshd, dropout_p,
+                             is_causal, attn_mask, scale, sliding_window_size);
+
+  logsumexp = torch::stable::transpose(logsumexp, 1, 2);
+
+  return std::make_tuple(output, std::move(logsumexp));
 }
 
 // Out variant: writes the attention result directly into a caller-owned
 // buffer. Lets callers that already hold a destination (e.g. the vLLM CPU
 // attention backend, which is handed a pre-allocated output tensor) skip the
-// full-size copy that the allocating variant forces on them. logsumexp is
-// still computed as kernel scratch but dropped, since the op returns ().
+// full-size copy that the allocating variant forces on them. The impl still
+// returns a logsumexp placeholder; this variant drops it.
 void zentorch_sdpa_out(const torch::stable::Tensor &query,
                        const torch::stable::Tensor &key,
                        const torch::stable::Tensor &value, double dropout_p,
@@ -335,10 +224,9 @@ void zentorch_sdpa_out(const torch::stable::Tensor &query,
                    out.scalar_type(), " instead.");
     ZENTORCH_CHECK(out.sizes().equals(query.sizes()),
                    "zentorch_sdpa.out: output should have the same shape as "
-                   "Query, expected ",
-                   c10::IntArrayRef(query.sizes().data(), query.sizes().size()),
-                   " but got ",
-                   c10::IntArrayRef(out.sizes().data(), out.sizes().size()));
+                   "Query, expected [",
+                   c10::Join(", ", query.sizes()), "] but got [",
+                   c10::Join(", ", out.sizes()), "]");
     zendnnl_sdpa_direct_kernel(query, key, value, out, dropout_p, is_causal,
                                /*attn_mask=*/std::nullopt, scale,
                                sliding_window_size, cu_seqlens_q, cu_seqlens_k);
