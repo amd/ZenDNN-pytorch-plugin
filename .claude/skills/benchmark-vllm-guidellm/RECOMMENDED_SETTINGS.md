@@ -478,7 +478,7 @@ windows on every machine.
 | gemma-4-26B-A4B-it | 900 | 840 | 480 |
 | gpt-oss-20b-BF16 | 960 | 540 | 480 |
 | Qwen3-30B-A3B-Instruct-2507 | 960 | 600 | 480 |
-| Laguna-XS-2.1 | 420 | 420 | 420 |
+| Laguna-XS-2.1 | 1440 | 420 | 420 |
 | granite-4.0-h-small | 2040 | 1200 | 900 |
 | granite-4.0-h-tiny | 480 | 300 | 300 |
 | LFM2.5-24B-A2B | 840 | n/c | n/c |
