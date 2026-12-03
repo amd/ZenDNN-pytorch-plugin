@@ -10,7 +10,7 @@ description: >-
   summarization, reasoning, variable-length, context-scaling), `vllm bench
   serve` for embedding models, and GuideLLM's audio backend for Whisper ASR.
   Loads models from Hugging Face or a local directory, handles llm-compressor
-  and torchao quantized checkpoints, can capture vLLM torch-profiler traces,
+  quantized checkpoints, can capture vLLM torch-profiler traces,
   and compares cross-instance KV-cache sharing (vLLM prefix caching vs a
   shared LMCache server over zero-copy SHM) on
   shared-prefix workloads. Validates a running stack with an 11-test self-check
@@ -253,7 +253,7 @@ for the largest selected workload, though (see Stage 4).
 
 **Always ask for the image. There is no default.** Export `VLLM_IMAGE` before
 running: without it `run_sweep.sh` prompts on a TTY and aborts otherwise, and
-`generate-config.sh` (and `start.sh --native`/`--torchao`) exit with an error. Prefer an image already on
+`generate-config.sh` (and `start.sh --native`) exit with an error. Prefer an image already on
 the host (`podman images`); public zentorch tags are at
 https://hub.docker.com/r/amdih/zendnn_zentorch/tags .
 
@@ -273,9 +273,8 @@ Quantization (affects only the image, never how the model is loaded):
 |-----|-------|-------|
 | bf16 / fp16 | none | base image |
 | llm-compressor (w8a8, w4a16, ...) | `--quant` | base image, no rebuild |
-| torchao (`quant_method=torchao`) | `--quant --torchao` | derived `<image>_torchao-<ver>` with `torchao>=0.10.0` (pin with `TORCHAO_VERSION=0.17.0`) |
 
-`--torchao` without `--quant` is an error.
+TorchAO is not supported for LLM inference/benchmarking.
 
 To test in-container env vars without editing scripts, set
 `SET_ENV_VAR_BEFORE_VLLM_SERVE` to a shell prefix that ends in `&&`, e.g.
@@ -486,7 +485,6 @@ nohup scripts/run_sweep.sh -N 4 -w chat -m "meta-llama/Llama-3.1-8B-Instruct | l
 |------|-------|
 | bf16 / fp16 model | none |
 | llm-compressor quant | `--quant` |
-| torchao quant | `--quant --torchao` |
 | local model dir | `--models-dir DIR` (with any of the above) |
 | instances | `-N N` |
 | workloads | `-w NAME` (repeatable) |
@@ -895,7 +893,7 @@ several sweeps can be concatenated and plotted against instance count.
   `vllm_v0.31.0_zentorch_v2.13.0.3:ubuntu26.04_20261007`, which answers both a
   text and an image question correctly. Treat it as per-build rather than
   fixed: send one `curl` chat request and read the answer before each sweep.
-- **The `_native`, `_torchao-*` and `_lmcache` images are
+- **The `_native` and `_lmcache` images are
   cached** by tag. If the base image or the LMCache checkout changes, delete the
   derived image or the run uses the stale one. For `_lmcache`, `start.sh` prints
   the image's `lmcache.commit` label and warns when the checkout differs.

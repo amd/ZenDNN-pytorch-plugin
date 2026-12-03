@@ -31,8 +31,6 @@ Options:
   --native        Use the native backend: build an image without zentorch from
                   the base VLLM_IMAGE and use it (same as BACKEND=native)
   --zentorch      Use the zentorch backend (default; same as BACKEND=zentorch)
-  --torchao       Build a derived image with torchao>=0.10.0 pre-installed
-                  (required for models with quant_method=torchao)
   --lmcache       Build a derived image with the local LMCache checkout
                   installed (NO_GPU_EXT) and bring up a shared
                   lmcache server wired to every instance via the MP connector.
@@ -68,7 +66,6 @@ NO_WAIT=false
 # Backend selection: "zentorch" (default) or "native". Override via the
 # BACKEND env var or the --native/--zentorch flags below.
 BACKEND="${BACKEND:-zentorch}"
-USE_TORCHAO=false
 USE_LMCACHE=false
 # The caller's values, before .env is sourced; the hybrid-model step below
 # fills in only what the caller left unset.
@@ -82,7 +79,6 @@ while [[ $# -gt 0 ]]; do
         --regenerate) REGENERATE=true; shift ;;
         --native) BACKEND=native; shift ;;
         --zentorch) BACKEND=zentorch; shift ;;
-        --torchao|--with-torchao) USE_TORCHAO=true; shift ;;
         --lmcache) USE_LMCACHE=true; shift ;;
         --no-limits) GENERATE_ARGS+=("--no-limits"); shift ;;
         --no-mem-limit) GENERATE_ARGS+=("--no-mem-limit"); shift ;;
@@ -140,42 +136,6 @@ if [[ "$BACKEND" == "native" ]]; then
 
     export VLLM_IMAGE="$NATIVE_IMAGE"
     GENERATE_ARGS+=("--image" "$NATIVE_IMAGE" "--native")
-    REGENERATE=true
-    echo ""
-fi
-
-if $USE_TORCHAO; then
-    if [[ -z "${VLLM_IMAGE:-}" ]]; then
-        echo "ERROR: VLLM_IMAGE must be set to the base image the torchao image is built from." >&2
-        exit 1
-    fi
-    BASE_IMAGE="$VLLM_IMAGE"
-    TORCHAO_SPEC="${TORCHAO_VERSION:+torchao==${TORCHAO_VERSION}}"
-    TORCHAO_SPEC="${TORCHAO_SPEC:-torchao>=0.10.0}"
-    TORCHAO_TAG="${TORCHAO_VERSION:-latest}"
-    TORCHAO_IMAGE="${BASE_IMAGE}_torchao-${TORCHAO_TAG}"
-    TEMP_CONTAINER="vllm-torchao-build-$$"
-
-    if podman image exists "$TORCHAO_IMAGE" 2>/dev/null; then
-        echo "--- torchao image already exists: $TORCHAO_IMAGE ---"
-    else
-        echo "--- Building torchao image (installing ${TORCHAO_SPEC}) ---"
-        echo "  Base:   $BASE_IMAGE"
-        echo "  Target: $TORCHAO_IMAGE"
-
-        BUILD_CONTAINER="$TEMP_CONTAINER"
-        podman run --entrypoint bash --name "$TEMP_CONTAINER" "$BASE_IMAGE" \
-            -c "pip install --no-cache-dir '${TORCHAO_SPEC}' && python -c 'import torchao; print(\"torchao\", torchao.__version__)'"
-
-        podman commit --change 'ENTRYPOINT ["vllm", "serve"]' "$TEMP_CONTAINER" "$TORCHAO_IMAGE"
-        podman rm "$TEMP_CONTAINER"
-        BUILD_CONTAINER=""
-
-        echo "  torchao image built successfully."
-    fi
-
-    export VLLM_IMAGE="$TORCHAO_IMAGE"
-    GENERATE_ARGS+=("--image" "$TORCHAO_IMAGE")
     REGENERATE=true
     echo ""
 fi

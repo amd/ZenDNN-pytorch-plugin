@@ -187,15 +187,13 @@ in every case.
 |----------|-------|------------|--------------|
 | **Normal** (bf16/fp16) | *(none)* | base zentorch image as-is | HF repo id or `--models-dir` |
 | **Quant — llm-compressor** | `--quant` | base image as-is (no rebuild) | HF repo id or `--models-dir` |
-| **Quant — torchao** | `--quant --torchao` | derived image with `torchao` installed | HF repo id or `--models-dir` |
 
 Rules:
 
-- `--quant` marks a quantized run. By **default it means llm-compressor format**
-  and uses the base image unchanged (no torchao install, no image rebuild).
-- `--torchao` is **only valid together with `--quant`**. It builds a derived
-  image with `torchao>=0.10.0` pre-installed — required for models with
-  `quant_method=torchao`. Passing `--torchao` without `--quant` is an error.
+- `--quant` marks a quantized run. It means **llm-compressor format**
+  and uses the base image unchanged (no image rebuild).
+- TorchAO is not supported for LLM inference/benchmarking. TorchAO is used
+  exclusively for RecSys model quantization (e.g. DLRMv2/DLRMv3).
 - A local model dir is **never mandatory**. Any run type can pull the model from
   the HuggingFace hub (needs `HF_TOKEN`) or load it from `--models-dir`.
 
@@ -215,19 +213,12 @@ HF_TOKEN=hf_xxx ./run_sweep.sh --quant \
 # 4. Quant, llm-compressor — base image, model from a local dir
 ./run_sweep.sh --quant --models-dir ~/models \
   -N 5 -m "Llama-3.1-8B-Instruct-w8a8 | l8b-w8a8"
-
-# 5. Quant, torchao — builds the torchao image, model from HuggingFace
-HF_TOKEN=hf_xxx ./run_sweep.sh --quant --torchao \
-  -N 5 -m "pytorch/Llama-3.1-8B-Instruct-int4 | l8b-int4"
 ```
 
 Notes:
 
 - The `MODELS=(...)` array near the top of `run_sweep.sh` is the default model
   list. CLI `-m`/`--model` entries override it.
-- For torchao runs you can pin the version via `TORCHAO_VERSION=0.17.0` in the
-  environment (consumed by `start.sh`). Without `--torchao`, this env var is a
-  no-op.
 - For gated HuggingFace models (e.g. Llama) a real `HF_TOKEN` is required. For
   local-only runs, any placeholder (e.g. `local-models-no-token-needed`) works.
 

@@ -27,7 +27,6 @@ CLI_MODELS=()
 CLI_MODELS_DIR=""
 CLI_NUM_INSTANCES=""
 CLI_QUANT=false
-CLI_TORCHAO=false
 CLI_NO_MEM_LIMIT=false
 CLI_NO_LIMITS=false
 CLI_LMCACHE=false
@@ -55,8 +54,6 @@ while [[ $# -gt 0 ]]; do
             CLI_NUM_INSTANCES="$2"; shift 2 ;;
         --quant)
             CLI_QUANT=true; shift ;;
-        --torchao)
-            CLI_TORCHAO=true; shift ;;
         --no-mem-limit)
             CLI_NO_MEM_LIMIT=true; shift ;;
         --profile)
@@ -84,15 +81,10 @@ Options:
                          Overrides the VARIANTS array.
   --zentorch             Sweep only the zentorch variant (default).
                          Overrides the VARIANTS array.
-  --quant                Quantized-model run (default: llm-compressor format).
-                         Uses the base image as-is, NO torchao install. Models
-                         may be HF repo ids (pulled from the hub, needs
-                         HF_TOKEN) or local dirs via --models-dir (or MODELS_DIR
-                         env).
-  --torchao              Only meaningful with --quant. Builds the derived
-                         torchao-enabled image (passes --torchao to start.sh).
-                         Use for models with quant_method=torchao. Without this,
-                         --quant does NOT change the image.
+  --quant                Quantized-model run (llm-compressor format). Uses the
+                         base image as-is. Models may be HF repo ids (pulled
+                         from the hub, needs HF_TOKEN) or local dirs via
+                         --models-dir (or MODELS_DIR env).
   --no-mem-limit         Drop the per-instance mem_limit while keeping cpuset
                          pinning (forwarded to start.sh). Use when the memory
                          cgroup OOM-kills containers despite ample free host RAM.
@@ -231,14 +223,8 @@ EOF
     esac
 done
 
-# --quant marks a quantized run (llm-compressor by default, no image change).
-# --torchao (only with --quant) opts into the derived torchao image build.
+# --quant marks a quantized run (llm-compressor format, no image change).
 QUANT="$CLI_QUANT"
-TORCHAO="$CLI_TORCHAO"
-if [[ "$TORCHAO" == "true" && "$QUANT" != "true" ]]; then
-    echo "ERROR: --torchao requires --quant." >&2
-    exit 1
-fi
 
 # ----------------------------------------------------------------------------
 # 1. MODELS TO SWEEP  --  fill in your 20 models here
@@ -1340,11 +1326,7 @@ run_one() {
     echo "  log        = $run_log"
 
     # Build start.sh args (same for dry-run and real run).
-    # --torchao is only added when both --quant and --torchao were passed.
     local start_args=(--regenerate --timeout "$HEALTH_TIMEOUT" -m "$model_path")
-    if [[ "$TORCHAO" == "true" ]]; then
-        start_args=(--torchao "${start_args[@]}")
-    fi
     if [[ -n "$MODELS_DIR" ]]; then
         start_args+=(--models-dir "$MODELS_DIR")
     fi
@@ -1813,13 +1795,9 @@ else
 fi
 
 if [[ "$QUANT" == "true" ]]; then
-    if [[ "$TORCHAO" == "true" ]]; then
-        echo "  [OK]   --quant ON     : torchao image (start.sh --torchao)"
-    else
-        echo "  [OK]   --quant ON     : llm-compressor (base image, no torchao)"
-    fi
+    echo "  [OK]   --quant ON     : llm-compressor (base image)"
 else
-    echo "  [INFO] --quant OFF    : base image, no torchao"
+    echo "  [INFO] --quant OFF    : base image"
 fi
 
 # A per-rate window needs the harness to give each rate its own output name,

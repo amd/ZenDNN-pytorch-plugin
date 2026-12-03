@@ -28,7 +28,7 @@ the two together is vendored under `harness/` from
 upstream so re-syncs stay cheap.
 
 For a sweep over several models in one run, embedding or Whisper audio models,
-local model directories, llm-compressor/torchao quantized checkpoints or torch
+local model directories, llm-compressor quantized checkpoints or torch
 profiler traces, use the
 [`benchmark-vllm-guidellm`](../benchmark-vllm-guidellm/SKILL.md) skill instead.
 It carries a newer revision of this same multi-instance harness.

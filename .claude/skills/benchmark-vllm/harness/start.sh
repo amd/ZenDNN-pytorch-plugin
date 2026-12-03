@@ -40,8 +40,6 @@ Options:
   --native        Use the native backend: build an image without zentorch from
                   the base VLLM_IMAGE and use it (same as BACKEND=native)
   --zentorch      Use the zentorch backend (default; same as BACKEND=zentorch)
-  --torchao       Build a derived image with torchao>=0.10.0 pre-installed
-                  (required for models with quant_method=torchao)
   --no-limits     Skip cpuset/mem_limit/shm_size (for rootless/LSF environments)
   --no-mem-limit  Drop mem_limit only; keep cpuset/shm_size/cap_add/security_opt
   --no-wait       Start containers but don't wait for health checks
@@ -68,7 +66,6 @@ NO_WAIT=false
 # Backend selection: "zentorch" (default) or "native". Override via the
 # BACKEND env var or the --native/--zentorch flags below.
 BACKEND="${BACKEND:-zentorch}"
-USE_TORCHAO=false
 GENERATE_ARGS=()
 
 while [[ $# -gt 0 ]]; do
@@ -76,7 +73,6 @@ while [[ $# -gt 0 ]]; do
         --regenerate) REGENERATE=true; shift ;;
         --native) BACKEND=native; shift ;;
         --zentorch) BACKEND=zentorch; shift ;;
-        --torchao|--with-torchao) USE_TORCHAO=true; shift ;;
         --no-limits) GENERATE_ARGS+=("--no-limits"); shift ;;
         --no-mem-limit) GENERATE_ARGS+=("--no-mem-limit"); shift ;;
         --no-wait) NO_WAIT=true; shift ;;
@@ -95,7 +91,7 @@ esac
 # Fail fast (with remediation) on the host-level blockers that otherwise only
 # surface as a cryptic deep failure or a 20-min health-wait hang: unresolvable
 # image short-names, missing rootless cpuset delegation, and CNI version skew.
-# Runs against the BASE image (native/torchao builds pull from it first).
+# Runs against the BASE image (the native build pulls from it first).
 if [[ "${SKIP_HOST_CHECK:-0}" != "1" ]]; then
     LIMITS_ON=1
     for a in "${GENERATE_ARGS[@]:-}"; do
@@ -133,36 +129,6 @@ if [[ "$BACKEND" == "native" ]]; then
 
     export VLLM_IMAGE="$NATIVE_IMAGE"
     GENERATE_ARGS+=("--image" "$NATIVE_IMAGE" "--native")
-    REGENERATE=true
-    echo ""
-fi
-
-if $USE_TORCHAO; then
-    BASE_IMAGE="${VLLM_IMAGE:-amdih/zendnn_zentorch:vllm_v0.22.0_zentorch_v2.11.0.1_ubuntu22.04_2026_ww23}"
-    TORCHAO_SPEC="${TORCHAO_VERSION:+torchao==${TORCHAO_VERSION}}"
-    TORCHAO_SPEC="${TORCHAO_SPEC:-torchao>=0.10.0}"
-    TORCHAO_TAG="${TORCHAO_VERSION:-latest}"
-    TORCHAO_IMAGE="${BASE_IMAGE}_torchao-${TORCHAO_TAG}"
-    TEMP_CONTAINER="vllm-torchao-build-$$"
-
-    if podman image exists "$TORCHAO_IMAGE" 2>/dev/null; then
-        echo "--- torchao image already exists: $TORCHAO_IMAGE ---"
-    else
-        echo "--- Building torchao image (installing ${TORCHAO_SPEC}) ---"
-        echo "  Base:   $BASE_IMAGE"
-        echo "  Target: $TORCHAO_IMAGE"
-
-        podman run --entrypoint bash --name "$TEMP_CONTAINER" "$BASE_IMAGE" \
-            -c "pip install --no-cache-dir '${TORCHAO_SPEC}' && python -c 'import torchao; print(\"torchao\", torchao.__version__)'"
-
-        podman commit --change 'ENTRYPOINT ["vllm", "serve"]' "$TEMP_CONTAINER" "$TORCHAO_IMAGE"
-        podman rm "$TEMP_CONTAINER"
-
-        echo "  torchao image built successfully."
-    fi
-
-    export VLLM_IMAGE="$TORCHAO_IMAGE"
-    GENERATE_ARGS+=("--image" "$TORCHAO_IMAGE")
     REGENERATE=true
     echo ""
 fi

@@ -166,7 +166,7 @@ test/
 `test_matmul_tanh`, `test_mm`, `test_mm_silu`, `test_mm_silu_mul`,
 `test_qlinear`, `test_qlinear_eltwise`,
 `test_qlinear_mul_add`, `test_quant_embedding_bag`, `test_rms_norm`,
-`test_woq_linear`, `test_woq_linear_asymmetric`
+`test_woq_linear`
 
 ### model_tests/
 Custom models exercising fusion/graph patterns: addmm/mm unary + binary fusions,

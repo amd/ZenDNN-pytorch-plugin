@@ -79,11 +79,11 @@ hardcoded** (it drifts with the zentorch version):
 grep -E 'VLLM_(MIN|MAX)_VERSION' src/cpu/python/zentorch/vllm/_core.py
 grep -nE '0\.[0-9]+\.[0-9]+' src/cpu/python/zentorch/vllm/_core.py   # _VERSION_MAP entries
 ```
-Cross-check the out-of-tree runtime range and the Python/PyTorch/TorchAO
+Cross-check the out-of-tree runtime range and the Python/PyTorch
 requirements in `src/cpu/python/zentorch/vllm/README.md` — read the `| vLLM |`,
-`| Python |`, `| PyTorch |` and `| TorchAO |` rows of the requirements table:
+`| Python |` and `| PyTorch |` rows of the requirements table:
 ```bash
-grep -E '^\| (vLLM|Python|PyTorch|TorchAO) \|' src/cpu/python/zentorch/vllm/README.md
+grep -E '^\| (vLLM|Python|PyTorch) \|' src/cpu/python/zentorch/vllm/README.md
 ```
 No version numbers are reproduced in this skill on purpose: `_core.py` and that
 table are the only sources of truth, and any copy here would silently rot.
@@ -468,7 +468,7 @@ Run with the HF token at runtime, never baked in: `docker run -e HF_TOKEN=... ..
 - **`third_party/ZenDNN` is a symlink, not a submodule.** A ZenDNN checkout's own
   untracked files are not fetched by `git submodule update`, which would also
   replace the symlink with the public repo. Never re-init the submodule over it.
-- **Never hardcode the vLLM range or Python/PyTorch/TorchAO versions** — grep
+- **Never hardcode the vLLM range or Python/PyTorch versions** — grep
   `_core.py` and the README requirements table fresh each build.
 - **Confirm the vLLM version with the user before `pip install vllm`** — and
   validate it against the supported range first.
