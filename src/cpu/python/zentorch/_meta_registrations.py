@@ -1125,6 +1125,7 @@ def meta_zentorch_fused_moe(
     act,
     w13_scales=None,
     w2_scales=None,
+    expert_map=None,
     zentorch_op_name="zentorch::zentorch_fused_moe",
 ):
     return

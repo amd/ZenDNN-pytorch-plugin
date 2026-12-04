@@ -1386,12 +1386,13 @@ _ZentorchVoidShimFallbackOutBase = _ZentorchEmbBagFallbackOutBase
 class _ZentorchFusedMoe(_ZentorchVoidShimFallbackOutBase):
     """Lowering for `zentorch_fused_moe` (void return; mutates `output`).
 
-    Routed to the `aoti_torch_cpu_zentorch_fused_moe` C-shim so cpp_wrapper
-    emits a direct call instead of the slow `custom_op_wrapper`
+    Routed to the `aoti_torch_cpu_zentorch_fused_moe_v2` C-shim so
+    cpp_wrapper emits a direct call instead of the slow `custom_op_wrapper`
     Python path.
     """
 
-    _zen_shim_name = "aoti_torch_cpu_zentorch_fused_moe"
+    # v2 carries the optional `expert_map` schema arg (expert parallelism).
+    _zen_shim_name = "aoti_torch_cpu_zentorch_fused_moe_v2"
 
 
 class _ZentorchFusedFFNConcat(_ZentorchVoidShimFallbackOutBase):

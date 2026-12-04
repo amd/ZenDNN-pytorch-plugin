@@ -59,7 +59,7 @@ The op is the C++ landing pad vLLM's CPU MoE methods dispatch into: `CompressedT
 
 Both DA8W4 containers hold the same s4 nibble stream, so they are interchangeable. `torch.int8` therefore serves both quantized regimes and is disambiguated by its last dim: full width is DA8W8, half width is packed s4.
 
-The DA8W4 regime is symmetric-only (no zero-points) and needs no `expert_map` (CPU MoE is single-rank), so it maps 1:1 onto this schema: packed int4 weights go in `w13` / `w2` and per-group weight scales in `w13_scales` / `w2_scales`. See [§9 "DA8W4 weights"](#9-da8w4-weights).
+The DA8W4 regime is symmetric-only (no zero-points), so it maps 1:1 onto this schema: packed int4 weights go in `w13` / `w2` and per-group weight scales in `w13_scales` / `w2_scales`. See [§9 "DA8W4 weights"](#9-da8w4-weights).
 
 > **Note:**
 > - The op is an **out variant**: `output` is allocated by the caller and mutated in place. The schema marks it `Tensor(a!)` and the op returns `()`. The caller does **not** need to zero-initialise it — the weighted-reduce post-op writes every `[T, H]` element (the `k = 0` slot initialises, `k > 0` accumulate).
@@ -100,10 +100,12 @@ torch.ops.zentorch.zentorch_fused_moe(
     w2_bias,        # Optional[Tensor], [E, H]   or None
     topk_weights,   # Tensor, [T, K], f32, contiguous
     topk_id,        # Tensor, [T, K], int32, contiguous, values in [0, E)
+                    #   (global expert ids in [0, E_global) when expert_map is given)
     skip_weighted,  # bool; if true, requires K == 1 (router weight pre-applied by caller)
     act,            # str: 'silu' | 'gelu' | 'gelu_tanh' | 'swigluoai'
     w13_scales=None, # Optional[Tensor], [E, N] / [E, G, N] (DA8W8) or [E, G, N] (DA8W4) or None
     w2_scales=None, # Optional[Tensor], [E, K_out] / [E, G, K_out] (DA8W8) or [E, G, H] (DA8W4) or None
+    expert_map=None, # Optional[Tensor], [E_global], int32, contiguous (expert parallelism) or None
     *, zentorch_op_name='zentorch::zentorch_fused_moe'
 ) -> None
 ```
@@ -117,13 +119,14 @@ torch.ops.zentorch.zentorch_fused_moe(
 | `w13` | Tensor (bf16/f32/f16/int8/int32) | `[E, 2*I, H]` gate+up projection weights (concatenated), or packed s4 for DA8W4: `[E, 2*I, H/8]` int32 or `[E, 2*I, H/2]` int8. Sliced per-active-expert via `select(0, e)`. When DA8W8 or DA8W4, `w13_scales` is required. |
 | `w2` | Tensor (bf16/f32/f16/int8/int32) | `[E, H, I]` down-projection weights, or packed s4 for DA8W4: `[E, H, I/8]` int32 or `[E, H, I/2]` int8. Sliced per-active-expert via `select(0, e)`. When DA8W8 or DA8W4, `w2_scales` is required. |
 | `topk_weights` | Tensor (f32) | `[T, K]` router weights used by the weighted-reduce post-op. |
-| `topk_id` | Tensor (int32) | `[T, K]` expert ids, values in `[0, E)`. |
+| `topk_id` | Tensor (int32) | `[T, K]` expert ids, values in `[0, E)`. With `expert_map`, global expert ids in `[0, E_global)`. |
 | `skip_weighted` | bool | If `true`, the caller has already multiplied `input` by the (K=1) router weight, so the reduce post-op is fed an all-ones weight vector. |
 | `act` | str | Gated activation applied between W13 and W2. One of `'silu'`, `'gelu'`, `'gelu_tanh'`, `'swigluoai'`. Maps to `silu_and_mul`, `gelu_and_mul`, `swiglu_oai_mul` enums internally (`gelu_tanh` aliases `gelu_and_mul`). |
 | `w13_bias` | Tensor? (bf16/f32) | `[E, 2*I]` or `None`. Default `None`. |
 | `w2_bias` | Tensor? (bf16/f32) | `[E, H]` or `None`. Default `None`. |
 | `w13_scales` | Tensor? (f32/bf16) | Per-expert quantization scales for quantized `w13`. DA8W8: `[E, N]` (per-channel) or `[E, G, N]` (per-group). DA8W4: per-group `[E, G, N]`. Default `None` (for bf16/f32/fp16). |
 | `w2_scales` | Tensor? (f32/bf16) | Per-expert quantization scales for quantized `w2`. DA8W8: `[E, K_out]` (per-channel) or `[E, G, K_out]` (per-group). DA8W4: per-group `[E, G, H]`. Default `None` (for bf16/f32/fp16). |
+| `expert_map` | Tensor? (int32) | Expert parallelism (EP): `[E_global]`, 1-D, contiguous. Maps a global expert id to its local index in `w13` / `w2` (`[0, E)`), or to a negative value when the expert is on another rank; those slots contribute zero, so the sum over ranks equals the unsharded output. Same convention as vLLM's `expert_map`. Needs the routed path (`ZENTORCH_MOE_ROUTED=1`, bf16 / DA8W8 / DA8W4 weights); the legacy path rejects it. A rank with no local experts (`E = 0`) gets an all-zero `output`. `torch.ops.zentorch.zentorch_fused_moe_has_expert_map()` returns whether this process can take a map. Tests cover bf16 weights only; DA8W8 and DA8W4 take the same routed path, but quantized-weight EP is not yet test-covered. Default `None`. |
 | `zentorch_op_name` | str | Profiling / tracing name. Default `'zentorch::zentorch_fused_moe'`. |
 
 > **DA8W4 detection.** The routed frontend classifies the stacked `w13`
@@ -448,7 +451,7 @@ The MXFP4 regime is covered by `test/unittests/op_tests/test_e2m1_weights.py`, w
 
 The DA8W4 regime runs the same MoE FFN block with **symmetric int4 weights** and a **dynamically per-token s8-quantized bf16 activation**: each GEMM computes `s8 x s4 -> bf16` (`compute = s8`) on ZenDNN's AOCL-DLP backend (the s4 weights are widened to s8 inside the kernel). It is the fused-MoE analogue of the linear DA8W4 op — reuse a W4A16 checkpoint (compressed-tensors / GPTQ, symmetric, no act-ordering) but quantize the activation dynamically at inference time.
 
-It needs no DA8W4-specific schema: since it is symmetric-only (no zero-points) and CPU MoE is single-rank (no `expert_map`), every input maps directly onto the standard schema, and the op selects the DA8W4 kernel from `w13`'s packed layout in either container (see §4).
+It needs no DA8W4-specific schema: since it is symmetric-only (no zero-points), every input maps directly onto the standard schema, and the op selects the DA8W4 kernel from `w13`'s packed layout in either container (see §4). Under expert parallelism, DA8W4 accepts `expert_map` through the routed path, as bf16 and DA8W8 do (see `expert_map` in §4). Quantized-weight EP is not yet test-covered.
 
 ### 9.1 Argument mapping
 
@@ -459,7 +462,7 @@ It needs no DA8W4-specific schema: since it is symmetric-only (no zero-points) a
 | per-group W13 scale `[E, G, N]` | `w13_scales` |
 | per-group W2 scale `[E, G, H]` | `w2_scales` |
 | (symmetric — no zero-points) | *(no such arg)* |
-| (CPU single-rank — no expert map) | *(no such arg)* |
+| expert map (EP) | `expert_map` (routed path; quantized-weight EP not yet test-covered) |
 | `apply_router_weight_on_input` | `skip_weighted` |
 | gated activation | `act` |
 | optional expert bias | `w13_bias` / `w2_bias` (bf16; `None` when the checkpoint is bias-free) |
@@ -503,7 +506,7 @@ DA8W4 (`s4` weight) is **not** in ZenDNN's M-tile (ALGO 2) / N-tile (ALGO 3) reg
 | Container agreement | `w13.dtype == w2.dtype` — both must be the int32 container or both the int8 one |
 | Packed `K` divisibility | int32 container: `K % 8 == 0`; int8 container: `K % 2 == 0`. Only `w13`'s `K` (the hidden size) is checked; `w2`'s intermediate size is not. |
 | Zero points | Unsupported (symmetric only) — asymmetric `uint4` / act-reordered checkpoints must use the native vLLM CPU WNA16 MoE path |
-| Expert map | Not applicable — CPU MoE is single-rank (`supports_expert_map()` is `False`); topk ids index the stacked weights directly |
+| Expert map | Accepted on the routed path (`ZENTORCH_MOE_ROUTED=1`), same as bf16; not yet test-covered for DA8W4. Without a map, topk ids index the stacked weights directly |
 | Group size (per GEMM) | `K % G == 0` and `(K / G) % 4 == 0` (AOCL sym_quant constraint) |
 | Single-token + single-group W2 | The pathological combination `M_e == 1` **and** `inter == group_size` (W2 has a single quant group) trips an AOCL-DLP sym-quant edge case; real models (`inter >> group_size`) never hit it |
 

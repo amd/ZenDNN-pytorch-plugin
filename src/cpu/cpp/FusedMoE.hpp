@@ -25,6 +25,7 @@ void zentorch_fused_moe(torch::stable::Tensor &output,
                         bool skip_weighted, std::string_view act,
                         const std::optional<torch::stable::Tensor> &w13_scales,
                         const std::optional<torch::stable::Tensor> &w2_scales,
+                        const std::optional<torch::stable::Tensor> &expert_map,
                         std::string zentorch_op_name);
 
 } // namespace zentorch

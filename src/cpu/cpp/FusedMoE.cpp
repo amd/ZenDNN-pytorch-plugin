@@ -614,6 +614,7 @@ zendnnl::interface::status_t run_zendnn_routed_moe(
     std::string_view act,
     const std::optional<torch::stable::Tensor> &w13_scales,
     const std::optional<torch::stable::Tensor> &w2_scales,
+    const std::optional<torch::stable::Tensor> &expert_map,
     const std::string &zentorch_op_name, routed_moe_weight_kind_t weight_kind) {
   using zendnnl::interface::data_type_t;
   using zendnnl::lowoha::matmul::group_matmul_projection_params;
@@ -758,6 +759,13 @@ zendnnl::interface::status_t run_zendnn_routed_moe(
   routing.topk_weights_stride = static_cast<int>(topk_weights.stride(0));
   routing.skip_weighted = skip_weighted;
   routing.reduce_output = true;
+  // Expert parallelism: topk_id holds GLOBAL expert ids; expert_map maps each
+  // global id to a local expert index, or to a negative value when the expert
+  // is not resident on this rank (that slot then contributes nothing).
+  if (expert_map.has_value() && expert_map->defined()) {
+    routing.expert_map = expert_map->const_data_ptr<int32_t>();
+    routing.expert_map_size = static_cast<int>(expert_map->numel());
+  }
 
   return routed_fused_moe_direct('r', false, input.const_data_ptr(),
                                  static_cast<int>(input.stride(0)), tokens,
@@ -836,7 +844,24 @@ void zentorch_fused_moe(torch::stable::Tensor &output,
                         bool skip_weighted, std::string_view act,
                         const std::optional<torch::stable::Tensor> &w13_scales,
                         const std::optional<torch::stable::Tensor> &w2_scales,
+                        const std::optional<torch::stable::Tensor> &expert_map,
                         std::string zentorch_op_name) {
+
+  const bool has_expert_map = expert_map.has_value() && expert_map->defined();
+  if (has_expert_map) {
+    ZENTORCH_CHECK(expert_map->dim() == 1 &&
+                       expert_map->scalar_type() == c10::kInt &&
+                       expert_map->is_contiguous() && expert_map->numel() > 0,
+                   "zentorch_fused_moe: expert_map must be a non-empty, "
+                   "contiguous 1-D int32 tensor (global id -> local id, "
+                   "negative = expert not on this rank)");
+    // A rank can own no experts when the EP degree exceeds the global expert
+    // count. Every routed slot is then remote, so this rank contributes zero.
+    if (w13.dim() == 3 && w13.size(0) == 0) {
+      torch::stable::zero_(output);
+      return;
+    }
+  }
 
   const bool routed_enabled =
       static_cast<bool>(EnvReader::getEnvVariableAsInt("ZENTORCH_MOE_ROUTED"));
@@ -847,7 +872,7 @@ void zentorch_fused_moe(torch::stable::Tensor &output,
       routed_weight_kind != routed_moe_weight_kind_t::unsupported) {
     const auto status = run_zendnn_routed_moe(
         output, input, w13, w2, w13_bias, w2_bias, topk_weights, topk_id,
-        skip_weighted, act, w13_scales, w2_scales, zentorch_op_name,
+        skip_weighted, act, w13_scales, w2_scales, expert_map, zentorch_op_name,
         routed_weight_kind);
     ZENTORCH_CHECK(
         status == zendnnl::interface::status_t::success,
@@ -855,6 +880,12 @@ void zentorch_fused_moe(torch::stable::Tensor &output,
         static_cast<int>(status));
     return;
   }
+
+  // The legacy grouping path indexes experts by local id only.
+  ZENTORCH_CHECK(!has_expert_map,
+                 "zentorch_fused_moe: expert_map (expert parallelism) needs "
+                 "the routed path: set ZENTORCH_MOE_ROUTED=1 and use bf16, "
+                 "DA8W8 or DA8W4 weights");
 
   const int64_t T = input.size(0);
   const int64_t K = topk_id.size(1);
@@ -1196,6 +1227,16 @@ void zentorch_fused_moe(torch::stable::Tensor &output,
 // Op registration
 // ---------------------------------------------------------------------------
 
+// Capability probe for expert parallelism: true when a call with expert_map
+// can succeed in this process. expert_map needs the routed path, so this is
+// false under ZENTORCH_MOE_ROUTED=0 (read once per process, as in the op).
+// Weight support still applies: bf16, DA8W8 and DA8W4 take the routed path.
+bool zentorch_fused_moe_has_expert_map() {
+  static const bool routed =
+      EnvReader::getEnvVariableAsInt("ZENTORCH_MOE_ROUTED") != 0;
+  return routed;
+}
+
 // Drops all FusedMoE per-expert view caches (ExpertSliceCache). Primarily a
 // test hook so each case starts with no cross-call view-cache state.
 void zentorch_flush_moe_weight_cache() {
@@ -1213,7 +1254,11 @@ STABLE_TORCH_LIBRARY_FRAGMENT(zentorch, m) {
         "Tensor topk_weights, Tensor topk_id, "
         "bool skip_weighted, str act, "
         "Tensor? w13_scales=None, Tensor? w2_scales=None, "
+        "Tensor? expert_map=None, "
         "*, str zentorch_op_name='zentorch::zentorch_fused_moe') -> ()");
+
+  // Capability probe: callers (vLLM) check this before passing expert_map.
+  m.def("zentorch_fused_moe_has_expert_map() -> bool");
 
   m.def("zentorch_flush_moe_weight_cache() -> ()");
 }
@@ -1229,6 +1274,8 @@ STABLE_TORCH_LIBRARY_IMPL(zentorch, CPU, m) {
 STABLE_TORCH_LIBRARY_IMPL(zentorch, CompositeExplicitAutograd, m) {
   m.impl("zentorch_flush_moe_weight_cache",
          TORCH_BOX(&zentorch::zentorch_flush_moe_weight_cache));
+  m.impl("zentorch_fused_moe_has_expert_map",
+         TORCH_BOX(&zentorch::zentorch_fused_moe_has_expert_map));
 }
 
 } // namespace zentorch

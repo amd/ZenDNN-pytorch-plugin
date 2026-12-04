@@ -281,6 +281,13 @@ AOTI_TORCH_EXPORT AOTITorchError aoti_torch_cpu_zentorch_fused_moe(
     const char *act, AtenTensorHandle *w13_scales, AtenTensorHandle *w2_scales,
     const char *zentorch_op_name);
 
+AOTI_TORCH_EXPORT AOTITorchError aoti_torch_cpu_zentorch_fused_moe_v2(
+    AtenTensorHandle output, AtenTensorHandle input, AtenTensorHandle w13,
+    AtenTensorHandle w2, AtenTensorHandle *w13_bias, AtenTensorHandle *w2_bias,
+    AtenTensorHandle topk_weights, AtenTensorHandle topk_id, bool skip_weighted,
+    const char *act, AtenTensorHandle *w13_scales, AtenTensorHandle *w2_scales,
+    AtenTensorHandle *expert_map, const char *zentorch_op_name);
+
 AOTI_TORCH_EXPORT AOTITorchError aoti_torch_cpu_zentorch_fused_ffn_concat_out(
     AtenTensorHandle output, AtenTensorHandle input,
     AtenTensorHandle w13_weight, AtenTensorHandle w2_weight,

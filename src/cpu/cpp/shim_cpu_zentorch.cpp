@@ -781,6 +781,21 @@ AOTITorchError aoti_torch_cpu_zentorch_fused_moe(
     AtenTensorHandle topk_weights, AtenTensorHandle topk_id, bool skip_weighted,
     const char *act, AtenTensorHandle *w13_scales, AtenTensorHandle *w2_scales,
     const char *zentorch_op_name) {
+  // v1 keeps its signature so existing AOTI artifacts still link; it is v2
+  // with no expert_map.
+  return aoti_torch_cpu_zentorch_fused_moe_v2(
+      output, input, w13, w2, w13_bias, w2_bias, topk_weights, topk_id,
+      skip_weighted, act, w13_scales, w2_scales, /*expert_map=*/nullptr,
+      zentorch_op_name);
+}
+
+// v2 adds the optional `expert_map` (expert parallelism).
+AOTITorchError aoti_torch_cpu_zentorch_fused_moe_v2(
+    AtenTensorHandle output, AtenTensorHandle input, AtenTensorHandle w13,
+    AtenTensorHandle w2, AtenTensorHandle *w13_bias, AtenTensorHandle *w2_bias,
+    AtenTensorHandle topk_weights, AtenTensorHandle topk_id, bool skip_weighted,
+    const char *act, AtenTensorHandle *w13_scales, AtenTensorHandle *w2_scales,
+    AtenTensorHandle *expert_map, const char *zentorch_op_name) {
   ZENTORCH_AOTI_SHIM({
     auto output_stable = stable_from_handle(output);
     zentorch::zentorch_fused_moe(
@@ -789,7 +804,8 @@ AOTITorchError aoti_torch_cpu_zentorch_fused_moe(
         stable_optional_from_handle(w2_bias), stable_from_handle(topk_weights),
         stable_from_handle(topk_id), skip_weighted, act,
         stable_optional_from_handle(w13_scales),
-        stable_optional_from_handle(w2_scales), zentorch_op_name);
+        stable_optional_from_handle(w2_scales),
+        stable_optional_from_handle(expert_map), zentorch_op_name);
   });
 }
 
