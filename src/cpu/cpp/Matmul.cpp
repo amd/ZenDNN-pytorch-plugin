@@ -260,11 +260,14 @@ torch::stable::Tensor zentorch_addmm_1dbias(const torch::stable::Tensor &self,
       static_cast<float>(alpha), zentorch_op_name);
 }
 
-torch::stable::Tensor zentorch_addmm(const torch::stable::Tensor &self,
-                                     const torch::stable::Tensor &mat1,
-                                     const torch::stable::Tensor &mat2,
-                                     double beta, double alpha,
-                                     std::string zentorch_op_name) {
+// is_weight_const lets ZenDNN cache mat2 by data pointer. The caller decides:
+// zentorch_addmm passes true, since mat2 can be a frozen weight there and the
+// op cannot tell; zentorch_baddbmm passes false, since batch2 is an activation
+// whose values can change at the same address.
+static torch::stable::Tensor
+addmm_impl(const torch::stable::Tensor &self, const torch::stable::Tensor &mat1,
+           const torch::stable::Tensor &mat2, double beta, double alpha,
+           std::string zentorch_op_name, const bool is_weight_const) {
 
   // if alpha is zero, return beta * self directly from here itself.
   // Dont enter the matmul impl.
@@ -345,7 +348,16 @@ torch::stable::Tensor zentorch_addmm(const torch::stable::Tensor &self,
       get_contiguous_view(add_input)};
   return zentorch_matmul_impl(mat1, mat2, empty_bias, result, post_op_ids,
                               post_op_buffers, beta_float, alpha_float,
-                              zentorch_op_name);
+                              zentorch_op_name, is_weight_const);
+}
+
+torch::stable::Tensor zentorch_addmm(const torch::stable::Tensor &self,
+                                     const torch::stable::Tensor &mat1,
+                                     const torch::stable::Tensor &mat2,
+                                     double beta, double alpha,
+                                     std::string zentorch_op_name) {
+  return addmm_impl(self, mat1, mat2, beta, alpha, std::move(zentorch_op_name),
+                    true /* is_weight_const */);
 }
 
 torch::stable::Tensor zentorch_baddbmm(const torch::stable::Tensor &self,
@@ -370,22 +382,12 @@ torch::stable::Tensor zentorch_baddbmm(const torch::stable::Tensor &self,
     return mul_scalar(self, beta_float);
   }
 
-  // self, batch1 and batch2 are not copied here; the compiled path makes them
-  // contiguous through the layout constraint of this op (_meta_registrations).
-  // self reaches zentorch_addmm per batch, which still normalizes its add
-  // input.
-  if (zentorch_checks_enabled()) {
-    const auto check_contiguous = [&](const torch::stable::Tensor &tensor,
-                                      std::string_view name) {
-      ZENTORCH_CHECK(is_contiguous_by_strides(tensor), zentorch_op_name, ": ",
-                     name, " must be contiguous, got sizes [",
-                     c10::Join(", ", tensor.sizes()), "] and strides [",
-                     c10::Join(", ", tensor.strides()), "]");
-    };
-    check_contiguous(self, "self");
-    check_contiguous(batch1, "batch1");
-    check_contiguous(batch2, "batch2");
-  }
+  // self, batch1 and batch2 are not copied here and must be contiguous; the
+  // compiled path provides that through this op's layout constraint
+  // (_meta_registrations).
+  check_contiguous(self, zentorch_op_name, "self");
+  check_contiguous(batch1, zentorch_op_name, "batch1");
+  check_contiguous(batch2, zentorch_op_name, "batch2");
 
   torch::stable::Tensor result =
       create_linear_and_matmul_output_tensor(batch1, batch2);
@@ -395,14 +397,16 @@ torch::stable::Tensor zentorch_baddbmm(const torch::stable::Tensor &self,
   // matmul. Hence executing this function as a looped addmm. As soon as the
   // kernel is supported from zendnnl, this loop will be removed and kernels
   // shall be used.
+  // batch2 is a runtime operand (bmm passes false for the same reason).
   const int batch_count = static_cast<int>(self.size(0));
   for (int idx = 0; idx < batch_count; ++idx) {
     torch::stable::Tensor result_slice = torch::stable::select(result, 0, idx);
     torch::stable::copy_(result_slice,
-                         zentorch_addmm(torch::stable::select(self, 0, idx),
-                                        torch::stable::select(batch1, 0, idx),
-                                        torch::stable::select(batch2, 0, idx),
-                                        beta, alpha, zentorch_op_name));
+                         addmm_impl(torch::stable::select(self, 0, idx),
+                                    torch::stable::select(batch1, 0, idx),
+                                    torch::stable::select(batch2, 0, idx), beta,
+                                    alpha, zentorch_op_name,
+                                    false /* is_weight_const */));
   }
 
   return result;

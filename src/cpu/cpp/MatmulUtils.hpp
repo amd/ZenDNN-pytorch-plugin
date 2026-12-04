@@ -9,6 +9,7 @@
 #include <array>
 #include <functional>
 #include <optional>
+#include <string_view>
 #include <unordered_map>
 
 #include "EnvReader.hpp"
@@ -116,6 +117,16 @@ inline bool is_contiguous_by_strides(const torch::stable::Tensor &tensor) {
     }
   }
   return true;
+}
+
+// Runs regardless of ZENTORCH_ENABLE_CHECKS. The tests match the message.
+inline void check_contiguous(const torch::stable::Tensor &tensor,
+                             std::string_view zentorch_op_name,
+                             std::string_view name = "input") {
+  ZENTORCH_CHECK(is_contiguous_by_strides(tensor), zentorch_op_name, ": ", name,
+                 " must be contiguous, got sizes [",
+                 c10::Join(", ", tensor.sizes()), "] and strides [",
+                 c10::Join(", ", tensor.strides()), "]");
 }
 
 // Sizes and strides of a 2-d [N, K] (nn.Linear layout) weight read as the

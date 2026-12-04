@@ -410,12 +410,7 @@ void zentorch_qlinear_out_unary(
                  "AVX512 instructions.");
 
   // `input` is viewed as 2d for matmul computation.
-  if (zentorch_checks_enabled()) {
-    ZENTORCH_CHECK(is_contiguous_by_strides(input), zentorch_op_name,
-                   ": input must be contiguous, got sizes [",
-                   c10::Join(", ", input.sizes()), "] and strides [",
-                   c10::Join(", ", input.strides()), "]");
-  }
+  check_contiguous(input, zentorch_op_name);
   auto input_2d_view = get_2d_view(input);
 
   // `result` is viewed as 2d for matmul computation.
@@ -497,12 +492,7 @@ inline torch::stable::Tensor zentorch_qlinear_binary_binary(
                  "AVX512 instructions.");
 
   // `input` is viewed as 2d for matmul computation.
-  if (zentorch_checks_enabled()) {
-    ZENTORCH_CHECK(is_contiguous_by_strides(input), zentorch_op_name,
-                   ": input must be contiguous, got sizes [",
-                   c10::Join(", ", input.sizes()), "] and strides [",
-                   c10::Join(", ", input.strides()), "]");
-  }
+  check_contiguous(input, zentorch_op_name);
   auto input_2d_view = get_2d_view(input);
 
   auto binary1_input_2d_view = get_2d_view(get_contiguous_view(binary1_input));

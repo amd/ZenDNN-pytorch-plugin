@@ -205,12 +205,7 @@ void zentorch_woq_linear_unary_out(
   check_matmul_out_tensor(input, weight.size(weight.dim() - 1), out);
 
   // `input` is viewed as 2d for matmul computation.
-  if (zentorch_checks_enabled()) {
-    ZENTORCH_CHECK(is_contiguous_by_strides(input), zentorch_op_name,
-                   ": input must be contiguous, got sizes [",
-                   c10::Join(", ", input.sizes()), "] and strides [",
-                   c10::Join(", ", input.strides()), "]");
-  }
+  check_contiguous(input, zentorch_op_name);
   auto input_2d_view = get_2d_view(input);
   // `out` is viewed as 2d for matmul computation.
   auto out_2d = get_2d_view(out);
@@ -262,12 +257,7 @@ void zentorch_woq_linear_unary_binary_out(
   check_matmul_out_tensor(input, weight.size(weight.dim() - 1), out);
 
   // `input` is viewed as 2d for matmul computation.
-  if (zentorch_checks_enabled()) {
-    ZENTORCH_CHECK(is_contiguous_by_strides(input), zentorch_op_name,
-                   ": input must be contiguous, got sizes [",
-                   c10::Join(", ", input.sizes()), "] and strides [",
-                   c10::Join(", ", input.strides()), "]");
-  }
+  check_contiguous(input, zentorch_op_name);
   auto input_2d_view = get_2d_view(input);
   auto binary_input_2d_view = get_2d_view(get_contiguous_view(binary_input));
   // `out` is viewed as 2d for matmul computation.
@@ -322,12 +312,7 @@ void zentorch_woq_linear_binary_binary_out(
   check_matmul_out_tensor(input, weight.size(weight.dim() - 1), out);
 
   // `input` is viewed as 2d for matmul computation.
-  if (zentorch_checks_enabled()) {
-    ZENTORCH_CHECK(is_contiguous_by_strides(input), zentorch_op_name,
-                   ": input must be contiguous, got sizes [",
-                   c10::Join(", ", input.sizes()), "] and strides [",
-                   c10::Join(", ", input.strides()), "]");
-  }
+  check_contiguous(input, zentorch_op_name);
   auto input_2d_view = get_2d_view(input);
   auto binary1_input_2d_view = get_2d_view(get_contiguous_view(binary1_input));
   auto binary2_input_2d_view = get_2d_view(get_contiguous_view(binary2_input));

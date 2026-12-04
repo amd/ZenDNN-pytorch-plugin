@@ -117,8 +117,9 @@ dtype and K-dimension (see §1).
 | Backend | AOCL-DLP (auto-routed by ZenDNN for W4A8) |
 
 Mode inference / weight dtype-shape check (`check_weight_and_infer_is_da8w4`)
-always runs (needed to dispatch). All other checks — dtypes, dims, contiguity,
-and the out variant's `out` tensor — are **gated behind `ZENTORCH_ENABLE_CHECKS`**
+always runs (needed to dispatch), and so does the input contiguity check. All
+other checks — dtypes, dims, weight/scales/bias contiguity, and the out
+variant's `out` tensor — are **gated behind `ZENTORCH_ENABLE_CHECKS`**
 (off by default); contiguity/shape are otherwise guaranteed by the replacement /
 lowering.
 

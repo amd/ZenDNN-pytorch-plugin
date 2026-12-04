@@ -39,6 +39,27 @@ class Test_Baddbmm_Op(MMTestCase):
             rtol=1e-2,
         )
 
+    @MMTestCase.hypothesis_params_mm_itr(dtype_list=supported_dtypes)
+    @unittest.skipIf(skip_test_pt_2_0, "Skipping test due to PT2.0 instability")
+    def test_baddbmm_batch2_overwritten_in_place(self, dtype):
+        # A reused buffer: same data pointer and shape, new values. batch2 is
+        # not a constant weight, so the second call must not reuse what the
+        # first call cached for it.
+        tol = 1e-2 if dtype == "float16" else 1e-5
+        batch2 = self.data.y3d.clone()
+        torch.ops.zentorch.zentorch_baddbmm(self.data.input3d, self.data.x3d, batch2)
+        batch2.neg_()
+        self.assertEqual(
+            torch._C._VariableFunctions.baddbmm(
+                self.data.input3d, self.data.x3d, batch2
+            ),
+            torch.ops.zentorch.zentorch_baddbmm(
+                self.data.input3d, self.data.x3d, batch2
+            ),
+            atol=tol,
+            rtol=1e-2,
+        )
+
     @MMTestCase.hypothesis_params_mm_itr(dtype_list=["int"])
     def test_baddbmm_unsupported_dtype(self, dtype):
 

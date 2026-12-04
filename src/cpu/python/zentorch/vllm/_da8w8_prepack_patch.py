@@ -110,8 +110,9 @@ def _do_patch_da8w8_prepack() -> bool:
             return _orig_apply(self, layer, x, bias)
 
         w_q_name, w_s_name = self.layer_param_names[0], self.layer_param_names[1]
+        # The op rejects a non-contiguous input; .contiguous() is free otherwise.
         return torch.ops.zentorch.zentorch_dynamic_qlinear(
-            x,
+            x.contiguous(),
             getattr(layer, w_q_name),
             getattr(layer, w_s_name),
             bias,

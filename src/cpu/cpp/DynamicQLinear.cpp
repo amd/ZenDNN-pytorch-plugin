@@ -189,12 +189,7 @@ static void dispatch_dynamic_qlinear(
     const torch::stable::Tensor &bias_t,
     const torch::stable::Tensor &input_scales_t, torch::stable::Tensor &result,
     const bool is_weight_prepacked, const std::string &zentorch_op_name) {
-  if (zentorch_checks_enabled()) {
-    ZENTORCH_CHECK(is_contiguous_by_strides(input), zentorch_op_name,
-                   ": input must be contiguous, got sizes [",
-                   c10::Join(", ", input.sizes()), "] and strides [",
-                   c10::Join(", ", input.strides()), "]");
-  }
+  check_contiguous(input, zentorch_op_name);
   auto input_2d = get_2d_view(input);
 
   // E2M1 shares the packed-s4 path; ZenDNN reads it as f4_e2m1 with E8M0
@@ -232,8 +227,8 @@ static void dispatch_dynamic_qlinear(
   // but correct one. We accept this because the compiled path is already safe
   // (lowering require_contiguous) and every frontend is expected to uphold the
   // contract. `input` falls under the same contract: the caller (lowering or
-  // vLLM's torchao patch) makes it contiguous; dispatch_dynamic_qlinear
-  // checks it.
+  // vLLM's DA8W8 prepack patch, vllm/_da8w8_prepack_patch.py) makes it
+  // contiguous; dispatch_dynamic_qlinear checks it even with checks disabled.
   if (zentorch_checks_enabled()) {
     // weight_scales contiguity is checked with its dtype in
     // check_valid_common_dtypes_for_qlinear.

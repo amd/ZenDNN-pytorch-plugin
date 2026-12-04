@@ -4,7 +4,6 @@
 # ******************************************************************************
 
 import copy
-import os
 import unittest
 import torch
 from torch import nn
@@ -24,6 +23,7 @@ from unittest_utils import (  # noqa: 402
     default_tolerance,
     test_with_freeze_opt,
     counters,
+    zentorch,
 )
 
 linear_dtypes = update_supported_dtypes(supported_dtypes, "zentorch_linear")
@@ -31,11 +31,11 @@ mm_dtypes = update_supported_dtypes(supported_dtypes, "zentorch_mm")
 addmm_dtypes = update_supported_dtypes(supported_dtypes, "zentorch_addmm")
 baddbmm_dtypes = update_supported_dtypes(supported_dtypes, "zentorch_baddbmm")
 
-# The linear and matmul ops read the input with its own strides and do not
-# copy it; on the compiled path the lowering or layout constraint makes it
-# contiguous. Running this file with ZENTORCH_ENABLE_CHECKS=1 also checks that
-# no non-contiguous input reaches the op. zentorch reads it once at startup.
-CHECKS_ENABLED = os.environ.get("ZENTORCH_ENABLE_CHECKS") == "1"
+# The linear and matmul ops do not copy the input; on the compiled path the
+# lowering or layout constraint makes it contiguous. The linear-family ops and
+# baddbmm reject a non-contiguous input (baddbmm also self and batch2) even
+# with ZENTORCH_ENABLE_CHECKS=0, so the compiled tests also show that no
+# non-contiguous input reaches them.
 
 
 def non_contiguous_2d(x):
@@ -215,7 +215,6 @@ class Test_Non_Contiguous_Input(AddmmTestCase):
                         freeze_opt,
                     )
 
-    @unittest.skipUnless(CHECKS_ENABLED, "Set ZENTORCH_ENABLE_CHECKS=1 before running")
     @AddmmTestCase.hypothesis_params_addmm_itr(dtype_list=linear_dtypes)
     @torch.inference_mode()
     def test_linear_eager_non_contiguous_input_fails_check(self, dtype):
@@ -227,6 +226,129 @@ class Test_Non_Contiguous_Input(AddmmTestCase):
                 RuntimeError, "input must be contiguous"
             ):
                 torch.ops.zentorch.zentorch_linear_unary(x, weight)
+
+    @AddmmTestCase.hypothesis_params_addmm_itr(dtype_list=baddbmm_dtypes)
+    @torch.inference_mode()
+    def test_baddbmm_eager_non_contiguous_input_fails_check(self, dtype):
+        operands = {
+            "self": self.data.input3d,
+            "batch1": self.data.x3d,
+            "batch2": self.data.y3d,
+        }
+        for operand, tensor in operands.items():
+            for name, non_contiguous in non_contiguous_3d(tensor).items():
+                args = dict(operands, **{operand: non_contiguous})
+                with self.subTest(operand=operand, input=name), self.assertRaisesRegex(
+                    RuntimeError, f"{operand} must be contiguous"
+                ):
+                    torch.ops.zentorch.zentorch_baddbmm(*args.values())
+
+    def _assert_eager_non_contiguous_input_fails_check(self, x, run_op):
+        for name, non_contiguous in non_contiguous_2d(x).items():
+            with self.subTest(input=name), self.assertRaisesRegex(
+                RuntimeError, "input must be contiguous"
+            ):
+                run_op(non_contiguous)
+
+    @torch.inference_mode()
+    def test_qlinear_eager_non_contiguous_input_fails_check(self):
+        if not zentorch._C.is_avx512_supported():
+            self.skipTest("AVX512 not supported")
+        m, k, n = 8, 64, 32
+        weight = torch.randint(-128, 127, (n, k), dtype=torch.int8)
+        self._assert_eager_non_contiguous_input_fails_check(
+            torch.randn(m, k),
+            lambda x: torch.ops.zentorch.zentorch_qlinear(
+                x,
+                weight,
+                torch.tensor([0.1]),
+                torch.tensor([0], dtype=torch.int32),
+                torch.ones(n),
+                torch.zeros(n, dtype=torch.int32),
+                None,
+                None,
+                None,
+                torch.float32,
+            ),
+        )
+
+    @torch.inference_mode()
+    def test_qlinear_mul_add_eager_non_contiguous_input_fails_check(self):
+        if not zentorch._C.is_avx512_supported():
+            self.skipTest("AVX512 not supported")
+        m, k, n = 8, 64, 32
+        weight = torch.randint(-128, 127, (n, k), dtype=torch.int8)
+        binary_input = torch.randn(m, n)
+        self._assert_eager_non_contiguous_input_fails_check(
+            torch.randn(m, k),
+            lambda x: torch.ops.zentorch.zentorch_qlinear_mul_add(
+                x,
+                weight,
+                torch.tensor([0.1]),
+                torch.tensor([0], dtype=torch.int32),
+                torch.ones(n),
+                torch.zeros(n, dtype=torch.int32),
+                binary_input,
+                binary_input,
+                None,
+                None,
+                None,
+                torch.float32,
+            ),
+        )
+
+    @torch.inference_mode()
+    def test_dynamic_qlinear_eager_non_contiguous_input_fails_check(self):
+        if not zentorch._C.is_avx512_supported():
+            self.skipTest("AVX512 not supported")
+        m, k, n = 8, 64, 32
+        weight = torch.randint(-128, 127, (n, k), dtype=torch.int8)
+        self._assert_eager_non_contiguous_input_fails_check(
+            torch.randn(m, k),
+            lambda x: torch.ops.zentorch.zentorch_dynamic_qlinear(
+                x, weight, torch.ones(1, n), None
+            ),
+        )
+
+    @torch.inference_mode()
+    def test_woq_linear_eager_non_contiguous_input_fails_check(self):
+        self.skip_if_bfloat16_unsupported_hardware()
+        m, k, n = 8, 64, 32
+        packed_weight = torch.ops.zentorch.zentorch_woq_repack_weight(
+            torch.randint(-8, 7, (n, k), dtype=torch.int8)
+        ).t()
+        scales = torch.ones(1, n)
+        add_input = torch.randn(m, n, dtype=torch.bfloat16)
+        ops = {
+            "woq_linear": lambda x: torch.ops.zentorch.zentorch_woq_linear(
+                x, packed_weight, scales, None
+            ),
+            "woq_linear_add": lambda x: torch.ops.zentorch.zentorch_woq_linear_add(
+                x, packed_weight, scales, None, add_input
+            ),
+            "woq_linear_add_add": (
+                lambda x: torch.ops.zentorch.zentorch_woq_linear_add_add(
+                    x, packed_weight, scales, None, add_input, add_input
+                )
+            ),
+        }
+        for op_name, run_op in ops.items():
+            with self.subTest(op=op_name):
+                self._assert_eager_non_contiguous_input_fails_check(
+                    torch.randn(m, k, dtype=torch.bfloat16), run_op
+                )
+
+    @torch.inference_mode()
+    def test_linear_gated_act_eager_non_contiguous_input_fails_check(self):
+        self.skip_if_bfloat16_unsupported_hardware()
+        m, k, n = 8, 64, 32
+        w13 = torch.randn(2 * n, k, dtype=torch.bfloat16)
+        self._assert_eager_non_contiguous_input_fails_check(
+            torch.randn(m, k, dtype=torch.bfloat16),
+            lambda x: torch.ops.zentorch.zentorch_linear_gated_act(
+                x, w13, activation="silu"
+            ),
+        )
 
 
 if __name__ == "__main__":
