@@ -320,7 +320,8 @@ literal E2M1 table rather than from the library.
 |------|--------|
 | `test_mxfp4_decode_and_prompt` | Op1 at decode (1-4 rows) and prompt (32-96 rows) shapes against the dequantized reference |
 | `test_inactive_prepack_tail` | `len(weights) > len(inputs)` with and without the tail's scales — each variant warms cold and then activates all four experts, and the outputs match either way |
-| `test_fused_moe_matches_reference`, `test_fused_moe_with_idle_experts` | the `[E, ...]` fused-MoE path with every expert routed, and with routing that leaves four of six idle so the tail carries scale slices |
+| `test_fused_moe_matches_reference`, `test_fused_moe_with_idle_experts` | the `[E, ...]` fused-MoE path (routed by default) with every expert routed, and with routing that leaves four of six idle |
+| `test_fused_moe_routed_matches_legacy` | the legacy fused-MoE grouping, whose scale lists carry the idle experts' tail, against the routed path |
 | `test_w2_dtype_must_be_e2m1`, `test_requires_bf16_input`, `test_k_must_match_two_codes_per_byte` | the regime's always-on refusals |
 | `test_missing_scale_fails`, `test_short_w2_scale_list_fails` | the widened scale-list bound still refuses a list short of the active count |
 | `test_scale_dtype_and_shape_are_checked` | `validate_weight_scales` and `validate_group_weight_scale` on E2M1 (requires `ZENTORCH_ENABLE_CHECKS=1`) |

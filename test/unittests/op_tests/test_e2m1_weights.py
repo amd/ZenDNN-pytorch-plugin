@@ -4,7 +4,9 @@
 # ******************************************************************************
 
 import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -45,6 +47,23 @@ GATED_ACTS = ("silu", "swigluoai")
 OTHER_GROUP = 16
 # EnvReader takes 0 or 1 only, so the native validators are on for "1" alone.
 CHECKS_ENABLED = os.environ.get("ZENTORCH_ENABLE_CHECKS") == "1"
+
+# EnvReader reads ZENTORCH_MOE_ROUTED once per process, so each path runs in
+# its own interpreter on the same saved inputs.
+FUSED_MOE_ARM = """
+import sys, torch, zentorch
+a = torch.load(sys.argv[1], weights_only=True)
+outs = []
+for ids, wts in zip(a["topk_ids"], a["topk_weights"], strict=True):
+    out = torch.full_like(a["x"], float("nan"))
+    torch.ops.zentorch.zentorch_fused_moe(
+        out, a["x"], a["w13"], a["w2"], a["w13_bias"], a["w2_bias"],
+        wts, ids, False, a["act"], a["w13_scales"], a["w2_scales"],
+    )
+    outs.append(out)
+torch.save(torch.stack(outs), sys.argv[2])
+"""
+ROUTED_GENERIC_LOG = "[ROUTED_MOE] path=generic"
 
 
 def fresh_weight_caches():
@@ -258,14 +277,11 @@ class Test_GroupMatmulE2M1(GroupMatmulTestCase):
 
     @torch.inference_mode()
     def test_fused_moe_with_idle_experts(self):
-        """Routing that leaves experts idle is what builds the prepack tail,
-        and E2M1 is the only regime whose tail carries scale slices. The active
-        set is not a prefix, so a w13/w2 slice paired with the wrong expert
-        shows up, and the second call reads what the first packed for the
-        experts it left idle."""
+        """Routing that leaves experts idle, then reads them, on the default
+        (routed) path. The active set is not a prefix, so a w13/w2 slice paired
+        with the wrong expert shows up. The legacy E2M1 scale tail is covered
+        by test_fused_moe_routed_matches_legacy."""
         E = 6
-        # Biases are active-only on both calls, so the tail fill must leave
-        # them alone while it carries the scales.
         for act in GATED_ACTS:
             with self.subTest(act=act):
                 warm = self._check_fused_moe(
@@ -278,6 +294,68 @@ class Test_GroupMatmulE2M1(GroupMatmulTestCase):
                     act=act,
                     with_bias=True,
                 )
+
+    def _fused_moe_arm(self, inputs, workdir, routed):
+        out_path = os.path.join(workdir, f"out_routed{int(routed)}.pt")
+        env = dict(
+            os.environ,
+            ZENTORCH_MOE_ROUTED=str(int(routed)),
+            ZENDNNL_API_LOG_LEVEL="3",
+        )
+        # The temp dir as cwd keeps a source-tree zentorch from shadowing the
+        # installed one.
+        run = subprocess.run(
+            [sys.executable, "-c", FUSED_MOE_ARM, inputs, out_path],
+            env=env,
+            cwd=workdir,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=180,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr[-4000:])
+        return torch.load(out_path, weights_only=True), run.stdout + run.stderr
+
+    def test_fused_moe_routed_matches_legacy(self):
+        """The routed API must give the legacy path's exact answer on gpt-oss's
+        call, swiglu_oai with both biases. The first call leaves four experts
+        idle, so legacy builds its E2M1 scale tail, and the second reads what it
+        packed for them. Its log line proves ZenDNN's routed API served the
+        call rather than the legacy grouping."""
+        E, H, inter, tokens, topk = 6, 256, 128, 8, 2
+        w13 = [e2m1_weight(self.gen, 2 * inter, H) for _ in range(E)]
+        w2 = [e2m1_weight(self.gen, H, inter) for _ in range(E)]
+        routings = [
+            torch.tensor([[3, 5]] * tokens),
+            torch.tensor([[0, 2], [1, 4], [3, 5], [0, 5]] * (tokens // 4)),
+            torch.stack(
+                [torch.randperm(E, generator=self.gen)[:topk] for _ in range(tokens)]
+            ),
+        ]
+        call = {
+            "x": torch.randn(tokens, H, generator=self.gen).to(torch.bfloat16),
+            "w13": torch.stack([w[0] for w in w13]),
+            "w2": torch.stack([w[0] for w in w2]),
+            "w13_bias": torch.stack(self._biases(E, 2 * inter)),
+            "w2_bias": torch.stack(self._biases(E, H)),
+            "topk_weights": torch.rand(
+                len(routings), tokens, topk, generator=self.gen
+            ).softmax(-1),
+            "topk_ids": torch.stack(routings).to(torch.int32),
+            "w13_scales": torch.stack([w[1] for w in w13]),
+            "w2_scales": torch.stack([w[1] for w in w2]),
+        }
+        with tempfile.TemporaryDirectory() as workdir:
+            inputs = os.path.join(workdir, "inputs.pt")
+            for act in GATED_ACTS:
+                with self.subTest(act=act):
+                    torch.save({**call, "act": act}, inputs)
+                    routed, routed_log = self._fused_moe_arm(inputs, workdir, True)
+                    legacy, legacy_log = self._fused_moe_arm(inputs, workdir, False)
+                    self.assertIn(ROUTED_GENERIC_LOG, routed_log)
+                    self.assertNotIn(ROUTED_GENERIC_LOG, legacy_log)
+                    self.assertFalse(routed.isnan().any())
+                    self.assertTrue(torch.equal(routed, legacy))
 
     @torch.inference_mode()
     def test_requires_bf16_input(self):

@@ -7,13 +7,13 @@
 `zentorch_fused_moe` is a single-call operator that executes the full
 Mixture-of-Experts (MoE) FFN block.
 
-For BF16, full-width DA8W8, and packed-s4 DA8W4, the default C++ frontend calls
-`routed_fused_moe_direct`:
+For BF16, full-width DA8W8, packed-s4 DA8W4, and MXFP4, the default C++
+frontend calls `routed_fused_moe_direct`:
 
 - Eligible DA8W8 prefill and decode calls use ZenDNN's routed tiny-GEMM
   executor.
-- BF16, DA8W4, and other valid calls outside the fast envelope use ZenDNN's
-  internal vector `group_matmul_direct` fallback.
+- BF16, DA8W4, MXFP4, and other valid calls outside the fast envelope use
+  ZenDNN's internal vector `group_matmul_direct` fallback.
 - `ZENTORCH_MOE_ROUTED=0` bypasses the routed API and selects the legacy
   ZenTorch grouping path.
 - f32 and f16 weight regimes retain the legacy path.
@@ -47,7 +47,7 @@ The C++ op assembles the per-active-expert input buffers and the routing metadat
 
 The op is the C++ landing pad vLLM's CPU MoE methods dispatch into: `CompressedTensorsW8A8Int8MoEMethod` (patched by `vllm/_int8_moe_patch.py`) for DA8W8, and vLLM's native ZEN_CPU WNA16 backend (`ZentorchExpertsInt4DA8W4` in `vllm/model_executor/layers/fused_moe/experts/zentorch_moe.py`) for DA8W4.
 
-**One op, three weight regimes.** The same schema and single backend call serve three weight formats:
+**One op, several weight regimes.** The same schema and single backend call serve these weight formats:
 
 | Regime | `w13` / `w2` dtype | Scales | Activation quant |
 |--------|--------------------|--------|------------------|
@@ -55,6 +55,7 @@ The op is the C++ landing pad vLLM's CPU MoE methods dispatch into: `CompressedT
 | **f32 / f16** | same as `input` | none | Legacy ZenTorch preparation |
 | **DA8W8** | `torch.int8`, full-width `[E, N, K]` | per-channel or per-group | Routed ZenDNN dispatch by default; legacy unique-token grouping when `ZENTORCH_MOE_ROUTED=0` |
 | **DA8W4** | packed s4: `torch.int32` `[E, N, K/8]` or `torch.int8` `[E, N, K/2]` | per-group `[E, G, N]` | Routed API with the ZenDNN generic grouped-Matmul fallback by default; bf16 grouping and per-expert-row dynamic quantization. `ZENTORCH_MOE_ROUTED=0` retains legacy ZenTorch preparation |
+| **MXFP4** | E2M1 codes: `torch.uint8` `[E, N, K/2]` | `float8_e8m0fnu` `[E, K/32, N]` | Routed API with the ZenDNN generic grouped-Matmul fallback by default, served by ZenDNN's MXFP4 kernel. `ZENTORCH_MOE_ROUTED=0` retains legacy ZenTorch preparation |
 
 Both DA8W4 containers hold the same s4 nibble stream, so they are interchangeable. `torch.int8` therefore serves both quantized regimes and is disambiguated by its last dim: full width is DA8W8, half width is packed s4.
 
@@ -151,7 +152,7 @@ torch.ops.zentorch.zentorch_fused_moe(
 | `act` | One of `'silu'`, `'gelu'`, `'gelu_tanh'`, `'swigluoai'` |
 | Active experts | `E_a > 1` required (`group_matmul_direct` needs ≥ 2 active experts); `E_a == 1` raises |
 
-Validation of stacked 3D weights / biases / scales lives in the producing Python layer — `vllm/_int8_moe_patch.py` for DA8W8, or the DA8W4 experts backend (`vllm/model_executor/layers/fused_moe/experts/zentorch_moe.py`) for DA8W4. The C++ fused-MoE op still checks `E_a > 1`, `topk_id[i] ∈ [0, E)`, unique-token preconditions, and grouped-buffer contiguity. The routed frontend classifies stacked BF16/DA8W8/DA8W4 weights and checks that `w13` and `w2` use the same regime; the legacy path performs the corresponding per-expert checks in `zentorch_group_matmul_out_impl`.
+Validation of stacked 3D weights / biases / scales lives in the producing Python layer — `vllm/_int8_moe_patch.py` for DA8W8, or the DA8W4 experts backend (`vllm/model_executor/layers/fused_moe/experts/zentorch_moe.py`) for DA8W4. The C++ fused-MoE op still checks `E_a > 1`, `topk_id[i] ∈ [0, E)`, unique-token preconditions, and grouped-buffer contiguity. The routed frontend classifies stacked BF16/DA8W8/DA8W4/MXFP4 weights and checks that `w13` and `w2` use the same regime; the legacy path performs the corresponding per-expert checks in `zentorch_group_matmul_out_impl`.
 
 ### Dynamic A8W8 quantization support
 
@@ -347,7 +348,7 @@ Read once at process start via `EnvReader` (`src/cpu/cpp/EnvReader.hpp`). Values
 
 | Variable | Default | Effect |
 |----------|---------|--------|
-| `ZENTORCH_MOE_ROUTED` | `1` | Use `routed_fused_moe_direct` for full-width DA8W8. `0` selects the existing ZenTorch grouping plus regular vector `group_matmul_direct` path. |
+| `ZENTORCH_MOE_ROUTED` | `1` | Use `routed_fused_moe_direct` for BF16, DA8W8, DA8W4, and MXFP4. `0` selects the existing ZenTorch grouping plus regular vector `group_matmul_direct` path. |
 | `ZENDNNL_ENABLE_ROUTED_MOE` | `1` | ZenDNN uses its routed fast executor when eligible. `0` keeps the routed API boundary but executes through ZenDNN's internal generic grouped-Matmul fallback. |
 | `ZENTORCH_MOE_PREQUANT` | `1` | Unique-token s8 quant on fused **DA8W8** only. DA8W4 always groups bf16. `0` groups bf16 on DA8W8 too. |
 | `ZENTORCH_TWO_PASS` | `0` | Split W13+act and W2+reduce into two `group_matmul_direct` calls. Forces unique-token off. |
@@ -431,7 +432,8 @@ The MXFP4 regime is covered by `test/unittests/op_tests/test_e2m1_weights.py`, w
 | Test | Checks |
 |------|--------|
 | `test_fused_moe_matches_reference` | Output matches the reference with every expert routed (relative error < 5e-2) |
-| `test_fused_moe_with_idle_experts` | Routing that leaves four of six experts idle, so the scale lists carry the prepack tail; a second call then routes to the experts the first left idle, reading what the warm packed for them |
+| `test_fused_moe_routed_matches_legacy` | The routed path, swigluoai with biases, matches `ZENTORCH_MOE_ROUTED=0` exactly; the first call leaves four of six experts idle, so the legacy scale lists carry the prepack tail, and the second reads what the warm packed for them |
+| `test_fused_moe_with_idle_experts` | On the default (routed) path, routing that leaves four of six experts idle, then a second call to the experts the first left idle |
 
 ### 8.7 Known limitations
 

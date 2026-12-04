@@ -567,12 +567,13 @@ static void scatter_tokens_to_experts(TokenExpertMapping &mapping,
   } // RECORD_FUNCTION pass2_parallel_memcpy
 }
 
-enum class routed_moe_weight_kind_t { unsupported, bf16, s8, s4 };
+enum class routed_moe_weight_kind_t { unsupported, bf16, s8, s4, e2m1 };
 
 // Classify one stacked [E, N, stored_K] weight from its logical contraction
-// width. DA8W4 may use either two signed nibbles per int8 or eight per int32.
-// The routed fast executor accepts only s8, while the routed API's generic
-// fallback forwards bf16 and s4 metadata to group_matmul_direct.
+// width. DA8W4 may use either two signed nibbles per int8 or eight per int32;
+// MXFP4 is two E2M1 codes per uint8. The routed fast executor accepts only s8,
+// while the routed API's generic fallback forwards the rest to
+// group_matmul_direct.
 static routed_moe_weight_kind_t
 classify_routed_moe_weight(const torch::stable::Tensor &weight,
                            int64_t logical_k) {
@@ -593,12 +594,15 @@ classify_routed_moe_weight(const torch::stable::Tensor &weight,
       (pack_factor == 8 && dtype == c10::kInt)) {
     return routed_moe_weight_kind_t::s4;
   }
+  if (pack_factor == 2 && is_e2m1_weight(weight)) {
+    return routed_moe_weight_kind_t::e2m1;
+  }
   return routed_moe_weight_kind_t::unsupported;
 }
 
-// Marshal a BF16, DA8W8, or DA8W4 MoE call into ZenDNN's routed superset API.
-// ZenDNN owns fast-vs-generic dispatch: eligible DA8W8 reaches the routed
-// executor, while BF16 and DA8W4 are rejected by that executor's format gate
+// Marshal a BF16, DA8W8, DA8W4, or MXFP4 MoE call into ZenDNN's routed superset
+// API. ZenDNN owns fast-vs-generic dispatch: eligible DA8W8 reaches the routed
+// executor, while the other formats are rejected by that executor's format gate
 // and are prepared by the routed API before calling group_matmul_direct.
 zendnnl::interface::status_t run_zendnn_routed_moe(
     torch::stable::Tensor &output, const torch::stable::Tensor &input,
@@ -672,15 +676,25 @@ zendnnl::interface::status_t run_zendnn_routed_moe(
     return zendnnl::interface::status_t::memory_bad_quant;
   }
   const bool is_quantized = weight_kind != routed_moe_weight_kind_t::bf16;
-  if (!is_quantized && ((w13_scales.has_value() && w13_scales->defined()) ||
-                        (w2_scales.has_value() && w2_scales->defined()))) {
+  const bool is_s4 = weight_kind == routed_moe_weight_kind_t::s4;
+  const bool is_e2m1 = weight_kind == routed_moe_weight_kind_t::e2m1;
+  const bool has_w13_scales = w13_scales.has_value() && w13_scales->defined();
+  const bool has_w2_scales = w2_scales.has_value() && w2_scales->defined();
+  if (!is_quantized && (has_w13_scales || has_w2_scales)) {
     return zendnnl::interface::status_t::memory_bad_quant;
   }
-  const data_type_t weight_dtype =
-      weight_kind == routed_moe_weight_kind_t::bf16
-          ? data_type_t::bf16
-          : (weight_kind == routed_moe_weight_kind_t::s4 ? data_type_t::s4
-                                                         : data_type_t::s8);
+  ZENTORCH_CHECK(!is_e2m1 || (has_w13_scales && has_w2_scales),
+                 zentorch_op_name,
+                 ": MXFP4 (uint8 E2M1) weights require w13_scales and "
+                 "w2_scales (float8_e8m0fnu)");
+  data_type_t weight_dtype = data_type_t::s8;
+  if (!is_quantized) {
+    weight_dtype = data_type_t::bf16;
+  } else if (is_s4) {
+    weight_dtype = data_type_t::s4;
+  } else if (is_e2m1) {
+    weight_dtype = data_type_t::f4_e2m1;
+  }
 
   const auto make_params =
       [&](const torch::stable::Tensor &src, const torch::stable::Tensor &dst,
@@ -694,11 +708,11 @@ zendnnl::interface::status_t run_zendnn_routed_moe(
         params.dynamic_quant = is_quantized;
         params.plugin_op = zentorch_op_name;
         if (is_quantized && scale.has_value() && scale->defined()) {
-          params.quant_params.src_scale.buff = nullptr;
-          params.quant_params.src_scale.dt = get_zendnnl_dtype(*scale);
-          params.quant_params.src_scale.dims = {tokens, 1};
-          params.quant_params.wei_scale.buff = scale->const_data_ptr();
-          params.quant_params.wei_scale.dt = get_zendnnl_dtype(*scale);
+          check_dynamic_quant_weight_scales(*scale, zentorch_op_name, is_e2m1);
+          set_dynamic_quant_params(params, *scale, tokens,
+                                   scale->size(scale->dim() - 1), is_s4,
+                                   is_e2m1);
+          // The routed API slices the expert-stacked scales itself.
           params.quant_params.wei_scale.dims.assign(scale->sizes().begin(),
                                                     scale->sizes().end());
         }
@@ -768,8 +782,10 @@ zendnnl::interface::status_t run_zendnn_routed_moe(
 //
 // `output` is mutated in place (Tensor(a!)). Returns ().
 //
-// This single op serves four weight regimes, dispatched by weight dtype
-// inside `zentorch_group_matmul_out_impl` (see GroupMatmul.cpp):
+// This single op serves four weight regimes. bf16, DA8W8, DA8W4 and MXFP4 go
+// to ZenDNN's routed API by default; f32 weights, and every regime under
+// ZENTORCH_MOE_ROUTED=0, are dispatched by weight dtype inside
+// `zentorch_group_matmul_out_impl` (see GroupMatmul.cpp):
 //   * bf16 / f32 weights            — plain grouped GEMM (no scales).
 //   * DA8W8 weights + scales        — unique-token s8 activation quant, then
 //     int8 grouping. W2 still dynamically quantizes the post-activation rows.
