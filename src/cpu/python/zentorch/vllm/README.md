@@ -154,7 +154,10 @@ No code changes are required. Once installed, simply run your vLLM inference wor
 export TORCHINDUCTOR_FREEZING=1          # Only supported from vLLM version 0.12.0 onwards
 export VLLM_USE_AOT_COMPILE=0            # Disable AOT compile - interferes with freezing
 export TORCHINDUCTOR_AUTOGRAD_CACHE=0    # Disable AOT compile - interferes with freezing
+# export ZENTORCH_SDPA=0                  # Opt out of zentorch SDPA attention (see note)
 ```
+
+> **Note:** `ZENTORCH_SDPA=0` turns off zentorch's SDPA attention in vLLM: encoder attention, and decoder prefill once [vllm#58298](https://github.com/vllm-project/vllm/pull/58298) lands. vLLM then runs its native attention, which gives a baseline for comparison. Set it before zentorch is imported, because the custom ops are registered at import time.
 
 #### Performance Libraries
 

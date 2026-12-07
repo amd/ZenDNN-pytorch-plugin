@@ -19,14 +19,16 @@ Reference: https://blog.vllm.ai/2025/11/20/vllm-plugin-system.html
 
 from __future__ import annotations
 
-import os
 import sys
 
 import torch
 from packaging import version as pkg_version
 
 from zentorch._logging import get_logger
-from zentorch._utils import zentorch_device_supported
+from zentorch._utils import (
+    zentorch_device_supported,
+    zentorch_sdpa_opted_out,
+)
 
 from zentorch.vllm._int8_moe_patch import (  # noqa: E402, F401
     _apply_int8_moe_patch_impl,
@@ -274,15 +276,13 @@ def _do_patch_cpu_sdpa() -> bool:
 
 def _apply_cpu_sdpa_patch() -> bool:
     """Opt out with ZENTORCH_SDPA=0 to keep vLLM's native encoder attention."""
-    if os.environ.get("ZENTORCH_SDPA", "1") == "0":
+    if zentorch_sdpa_opted_out():
         logger.debug(
             "[zentorch] CPU SDPA patch disabled (set ZENTORCH_SDPA=0 to disable)"
         )
         return False
     if not hasattr(torch.ops.zentorch, "zentorch_sdpa"):
-        logger.debug(
-            "[zentorch] zentorch_sdpa op unavailable; skipping CPU SDPA patch"
-        )
+        logger.debug("[zentorch] zentorch_sdpa op unavailable; skipping CPU SDPA patch")
         return False
     return patch_now_or_on_import(_CPU_ATTN_MODULE, _do_patch_cpu_sdpa)
 
@@ -375,7 +375,9 @@ def register() -> str | None:
 
     if not _INITIALIZED:
         _INITIALIZED = True
-        logger.info("[zentorch] vLLM %s detected (PyTorch %s)", vllm_ver, torch.__version__)
+        logger.info(
+            "[zentorch] vLLM %s detected (PyTorch %s)", vllm_ver, torch.__version__
+        )
         _apply_all_patches()
         logger.info("[zentorch] Applied patches: %s", APPLIED_PATCHES)
 

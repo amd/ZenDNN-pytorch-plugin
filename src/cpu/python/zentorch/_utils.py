@@ -37,6 +37,15 @@ def zentorch_device_supported(op_name: str) -> bool:
     return bool(getattr(torch.ops.zentorch, op_name)())
 
 
+def zentorch_sdpa_opted_out() -> bool:
+    """True when ZENTORCH_SDPA=0 keeps vLLM on native attention.
+
+    Read at call time. The encoder and prefill custom ops check it at import,
+    so the variable must be set before zentorch is imported.
+    """
+    return os.environ.get("ZENTORCH_SDPA", "1") == "0"
+
+
 def fused_ffn_mode() -> int:
     """ZENTORCH_FUSED_FFN: 0 = no dense-FFN fusion, 1 = vLLM dense-MLP patch,
     2 = gate/up linear + gated activation graph fusion (default)."""

@@ -8,7 +8,7 @@ from torch._inductor import ir
 from torch._inductor.lowering import make_fallback
 import functools
 
-from ._utils import _zen_encoder_attn_mask
+from ._utils import _zen_encoder_attn_mask, zentorch_sdpa_opted_out
 
 
 @functools.lru_cache(None)
@@ -203,7 +203,11 @@ def meta_zentorch_baddbmm(
     return bias.new_empty(input.shape[0], input.shape[1], weight.shape[-1])
 
 
-if hasattr(torch.ops.zentorch, "zentorch_sdpa"):
+# ZENTORCH_SDPA=0 leaves the two custom ops unregistered, so vLLM's
+# op-presence gates fall back to native attention and the switch keeps a
+# native baseline. The Meta kernels of zentorch_sdpa itself stay registered
+# below: the compile path still rewrites SDPA nodes into that op.
+if hasattr(torch.ops.zentorch, "zentorch_sdpa") and not zentorch_sdpa_opted_out():
 
     @torch.library.custom_op("zentorch::zentorch_sdpa_attn", mutates_args={"out"})
     def zentorch_sdpa_attn(
@@ -260,54 +264,147 @@ if hasattr(torch.ops.zentorch, "zentorch_sdpa"):
     ) -> None:
         return None
 
-    @register_meta("zentorch_sdpa")
-    def meta_zentorch_sdpa(
-        query,
-        key,
-        value,
-        dropout_p=0.0,
-        is_causal=False,
-        attn_mask=None,
-        scale=None,
-        sliding_window_size=0,
-        zentorch_op_name="zentorch::zentorch_sdpa",
-    ):
-        batch_size = query.size(0)
-        num_heads = query.size(1)
-        max_seqlen_batch_q = query.size(2)
+    @torch.library.custom_op(
+        "zentorch::zentorch_prefill_sdpa_attn", mutates_args={"output"}
+    )
+    def zentorch_prefill_sdpa_attn(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        output: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        prefill_query_start_loc: torch.Tensor,
+        seq_lens: torch.Tensor,
+        block_table: torch.Tensor,
+        num_native_reqs: int,
+        num_native_tokens: int,
+        scale: float,
+        sliding_window: int = -1,
+        is_causal: bool = True,
+        key_column_major: bool = True,
+        kv_cache_dtype: str = "auto",
+        k_scale: float = 1.0,
+        v_scale: float = 1.0,
+    ) -> bool:
+        """zentorch_sdpa.out for the decoder prefill rows of a vLLM CPU batch.
 
-        attention = torch.empty_like(query)
-        logsumexp = query.new_empty(
-            (
-                batch_size,
-                max_seqlen_batch_q,
-                num_heads,
-            ),
-            dtype=torch.float,
-        ).transpose(1, 2)
-        return (
-            attention,
-            logsumexp,
+        Tensor/scalar form of
+        ``zentorch._prefill_sdpa.zentorch_prefill_sdpa``,
+        which reads these fields from vLLM's attention metadata. Rows
+        ``[num_native_tokens, num_native_tokens + prefill_query_start_loc[-1])``
+        of ``output`` are written; the leading decode rows are untouched.
+        ``sliding_window`` is a ZenDNN width (``-1`` = off).
+
+        Returns ``False`` when the KV cache is neither unquantized nor
+        per-tensor fp8, when a cached prefix is not fully present in
+        ``block_table``, or when it sits in an AMX tiled cache
+        (``key_column_major=False``); the caller must then run native
+        attention.
+        """
+        # Imported lazily: zentorch.vllm imports this module through the plugin
+        # init, so a top-level import here would be circular.
+        from types import SimpleNamespace
+
+        from ._prefill_sdpa import zentorch_prefill_sdpa
+
+        attn_metadata = SimpleNamespace(
+            prefill_query_start_loc=prefill_query_start_loc,
+            seq_lens=seq_lens,
+            block_table=block_table,
+            num_native_reqs=num_native_reqs,
+            num_native_tokens=num_native_tokens,
+        )
+        return zentorch_prefill_sdpa(
+            query,
+            key,
+            value,
+            output,
+            key_cache,
+            value_cache,
+            attn_metadata,
+            scale,
+            sliding_window,
+            is_causal,
+            key_column_major=key_column_major,
+            kv_cache_dtype=kv_cache_dtype,
+            k_scale=k_scale,
+            v_scale=v_scale,
         )
 
-    @register_meta("zentorch_sdpa", "out")
-    def meta_zentorch_sdpa_out(
+    @zentorch_prefill_sdpa_attn.register_fake
+    def _(
         query,
         key,
         value,
-        dropout_p=0.0,
-        is_causal=False,
-        attn_mask=None,
-        scale=None,
-        sliding_window_size=0,
-        cu_seqlens_q=None,
-        cu_seqlens_k=None,
-        zentorch_op_name="zentorch::zentorch_sdpa.out",
-        out=None,
-    ):
-        # The kernel writes through `out` and returns nothing (matches the
-        # other zentorch .out ops). Packed cu_seqlens select the varlen layout.
-        return
+        output,
+        key_cache,
+        value_cache,
+        prefill_query_start_loc,
+        seq_lens,
+        block_table,
+        num_native_reqs,
+        num_native_tokens,
+        scale,
+        sliding_window=-1,
+        is_causal=True,
+        key_column_major=True,
+        kv_cache_dtype="auto",
+        k_scale=1.0,
+        v_scale=1.0,
+    ) -> bool:
+        return True
+
+
+@register_meta("zentorch_sdpa")
+def meta_zentorch_sdpa(
+    query,
+    key,
+    value,
+    dropout_p=0.0,
+    is_causal=False,
+    attn_mask=None,
+    scale=None,
+    sliding_window_size=0,
+    zentorch_op_name="zentorch::zentorch_sdpa",
+):
+    batch_size = query.size(0)
+    num_heads = query.size(1)
+    max_seqlen_batch_q = query.size(2)
+
+    attention = torch.empty_like(query)
+    logsumexp = query.new_empty(
+        (
+            batch_size,
+            max_seqlen_batch_q,
+            num_heads,
+        ),
+        dtype=torch.float,
+    ).transpose(1, 2)
+    return (
+        attention,
+        logsumexp,
+    )
+
+
+@register_meta("zentorch_sdpa", "out")
+def meta_zentorch_sdpa_out(
+    query,
+    key,
+    value,
+    dropout_p=0.0,
+    is_causal=False,
+    attn_mask=None,
+    scale=None,
+    sliding_window_size=0,
+    cu_seqlens_q=None,
+    cu_seqlens_k=None,
+    zentorch_op_name="zentorch::zentorch_sdpa.out",
+    out=None,
+):
+    # The kernel writes through `out` and returns nothing (matches the
+    # other zentorch .out ops). Packed cu_seqlens select the varlen layout.
+    return
 
 
 @register_meta("zentorch_embedding_bag")

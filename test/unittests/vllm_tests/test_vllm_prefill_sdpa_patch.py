@@ -7,10 +7,14 @@ import sys
 import types
 import unittest
 import unittest.mock
+from pathlib import Path
 
 import torch
 
 from ._test_constants import VLLM_AVAILABLE
+
+sys.path.append(str(Path(__file__).parent.parent))
+from op_tests.test_prefill_sdpa_attn import ATOL, RTOL, prefill_op_case  # noqa: E402
 
 
 @unittest.skipUnless(VLLM_AVAILABLE, "vLLM not installed")
@@ -27,7 +31,8 @@ class TestPrefillSdpaPatch(unittest.TestCase):
                 self.kv_cache_dtype = kv_cache_dtype
                 self.attn_type = "decoder"
                 self.alibi_slopes = None
-                self.sliding_window = None
+                # vLLM stores -1, not None, when there is no window.
+                self.sliding_window = -1
                 self.logits_soft_cap = None
                 self.sinks = None
                 self.kv_sharing_target_layer_name = None
@@ -79,6 +84,83 @@ class TestPrefillSdpaPatch(unittest.TestCase):
                 with self.subTest(kv_cache_dtype=kv_cache_dtype):
                     impl = fake.CPUAttentionBackendImpl(kv_cache_dtype)
                     self.assertEqual(impl.use_zentorch_prefill_sdpa, expected)
+
+    def test_patched_forward_runs_prefill_on_the_op(self):
+        """The patched forward gives the prefill rows to
+        zentorch_prefill_sdpa_attn, the op vLLM calls, and hands only the
+        leading decodes to the original forward."""
+        if not hasattr(torch.ops.zentorch, "zentorch_prefill_sdpa_attn"):
+            self.skipTest("zentorch_prefill_sdpa_attn op unavailable")
+        import vllm.config  # noqa: F401
+
+        import zentorch._prefill_sdpa as prefill
+        import zentorch.vllm._decoder_prefill_sdpa_patch as patch
+
+        # GQA, as the models routed here are: 8 query heads over 2 KV heads.
+        args, reference, scale = prefill_op_case(
+            "auto", 1.0, 1.0, num_heads=8, num_kv_heads=2
+        )
+        query, key, value, output, key_cache, value_cache = args[:6]
+        prefill_loc, seq_lens, block_table, num_native_reqs, num_native_tokens = args[
+            6:
+        ]
+        num_blocks, heads, block_size, dim = key_cache.shape
+        # Paged layout [num_blocks, heads, block_size, 2 * dim]: keys, then values.
+        kv_cache = torch.cat(
+            [
+                key_cache.reshape(num_blocks, heads, -1),
+                value_cache.reshape(num_blocks, heads, -1),
+            ],
+            dim=2,
+        ).view(num_blocks, heads, block_size, 2 * dim)
+        attn_metadata = types.SimpleNamespace(
+            causal=True,
+            num_actual_tokens=query.size(0),
+            query_start_loc=torch.tensor([0, 1, 7, 12], dtype=torch.int32),
+            seq_lens=seq_lens,
+            block_table=block_table,
+            prefill_query_start_loc=prefill_loc,
+            num_native_reqs=num_native_reqs,
+            num_native_tokens=num_native_tokens,
+            scheduler_metadata=None,
+            native_scheduler_metadata="native",
+        )
+        layer = types.SimpleNamespace(isa="vec", _k_scale_float=1.0, _v_scale_float=1.0)
+
+        fake = self._make_fake_cpu_attn_module()
+        native_forward = unittest.mock.Mock(return_value="native")
+        fake.CPUAttentionBackendImpl.forward = native_forward
+        with (
+            unittest.mock.patch.dict(sys.modules, {patch._TARGET_MODULE: fake}),
+            unittest.mock.patch.object(
+                patch, "zentorch_sdpa_supports_dtype", return_value=True
+            ),
+            unittest.mock.patch.object(
+                patch, "_model_dtype", return_value=torch.bfloat16
+            ),
+            # The op imports the helper when it runs, so a spy here is reached
+            # only through the op; a direct helper call from the patch is not.
+            unittest.mock.patch.object(
+                prefill, "zentorch_prefill_sdpa", wraps=prefill.zentorch_prefill_sdpa
+            ) as through_op,
+        ):
+            self.assertTrue(patch._do_patch_prefill_sdpa())
+            impl = fake.CPUAttentionBackendImpl("auto")
+            impl.scale = scale
+            impl.forward(layer, query, key, value, kv_cache, attn_metadata, output)
+
+        through_op.assert_called_once()
+        self.assertEqual(output[:num_native_tokens].abs().sum().item(), 0.0)
+        for token, expected in reference.items():
+            actual = output[token : token + expected.size(0)].float()
+            torch.testing.assert_close(actual, expected, atol=ATOL, rtol=RTOL)
+        native_forward.assert_called_once()
+        native_metadata = native_forward.call_args.args[6]
+        self.assertEqual(native_metadata.num_actual_tokens, num_native_tokens)
+        self.assertEqual(native_metadata.query_start_loc.tolist(), [0, 1])
+        self.assertEqual(native_metadata.seq_lens.tolist(), [9])
+        self.assertEqual(native_metadata.scheduler_metadata, "native")
+        self.assertIsNone(native_metadata.prefill_query_start_loc)
 
     def test_record_prefill_split_uses_cpu_attn_scheduler_metadata(self):
         """One decode then one fresh 4-token prefill: only the decode keeps
@@ -132,7 +214,6 @@ class TestPrefillSdpaPatch(unittest.TestCase):
         self.assertIs(attn_metadata.native_scheduler_metadata, native_metadata)
         self.assertEqual(attn_metadata.num_native_reqs, 1)
         self.assertEqual(attn_metadata.num_native_tokens, 1)
-        self.assertEqual(attn_metadata.num_extend_reqs, 0)
         self.assertEqual(attn_metadata.prefill_query_start_loc.tolist(), [0, 4])
 
 

@@ -6,17 +6,15 @@
 
 from __future__ import annotations
 
-import os
-
 import torch
 
-from zentorch._utils import zentorch_sdpa_supports_dtype  # noqa: F401
+from zentorch._utils import zentorch_sdpa_opted_out, zentorch_sdpa_supports_dtype
 
 __all__ = ["zentorch_sdpa_enabled", "zentorch_sdpa_supports_dtype"]
 
 
 def zentorch_sdpa_enabled(op_name: str = "zentorch_sdpa") -> bool:
     """False when ``ZENTORCH_SDPA=0`` opts out or ``op_name`` is unregistered."""
-    if os.environ.get("ZENTORCH_SDPA", "1") == "0":
+    if zentorch_sdpa_opted_out():
         return False
     return hasattr(torch.ops.zentorch, op_name)
