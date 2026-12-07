@@ -1,0 +1,249 @@
+diff --git a/ZenDNN_PyTorch_Plugin/benchmark/recsys/dlrmv2/main.py b/ZenDNN_PyTorch_Plugin/benchmark/recsys/dlrmv2/main.py
+
+--- a/ZenDNN_PyTorch_Plugin/benchmark/recsys/dlrmv2/main.py	2026-11-23 23:57:41.425076181 -0700
++++ b/ZenDNN_PyTorch_Plugin/benchmark/recsys/dlrmv2/main.py	2026-11-23 23:57:41.426076202 -0700
+@@ -3,6 +3,14 @@
+ # All rights reserved.
+ # ******************************************************************************
+ 
++import os
++
++# Spawned instances re-import this module; the CPU mask must be in place before
++# torch (and its OpenMP runtime) loads so KMP_AFFINITY pins threads inside it.
++_instance_cpus = os.environ.get("DLRM_INSTANCE_CPUS")
++if _instance_cpus:
++    os.sched_setaffinity(0, [int(cpu) for cpu in _instance_cpus.split(",")])
++
+ from utils import calc_cores, get_args, get_dataset
+ from model_loader import get_compiled_model
+ from torch import multiprocessing as mp
+@@ -10,10 +18,31 @@
+ import torch
+ import random
+ import numpy as np
+-import os
+ from torch.profiler import profile, record_function, ProfilerActivity
+-import sklearn
+-import zentorch
++
++try:
++    import zentorch
++except ImportError:
++    zentorch = None
++
++
++def thread_bind(cpus):
++    cpus = list(cpus)
++    if zentorch is not None:
++        zentorch.utils.thread_bind(cpus)
++    else:
++        os.sched_setaffinity(0, cpus)
++        torch.set_num_threads(len(cpus))
++
++
++def thread_masks():
++    masks = []
++    for tid in sorted(os.listdir("/proc/self/task"), key=int):
++        with open(f"/proc/self/task/{tid}/status") as status:
++            for line in status:
++                if line.startswith("Cpus_allowed_list:"):
++                    masks.append(line.split()[1])
++    return masks
+ 
+ # The default values for the environment variables are set for a 2-socket machine with 256 cores per socket.
+ num_sockets = int(os.getenv("NUM_SOCKETS", 2))  # number of CPU sockets
+@@ -71,7 +100,7 @@
+     lock,
+     i,
+ ):
+-    zentorch.utils.thread_bind(affinity)
++    thread_bind(affinity)
+     if model_type in ["export_quant32", "export_quant16"]:
+         model = torch.compile(model.module(check_guards=False), backend="zentorch")
+ 
+@@ -87,6 +116,11 @@
+             _ = dlrm_wrap(model, densex, index, offset)
+     end = time.time()
+     print(f"warmed up in sub_process {i} in :{(end - start):.4f} seconds", flush=True)
++    print(
++        f"BIND instance={i} want={affinity} proc={sorted(os.sched_getaffinity(0))} "
++        f"torch_threads={torch.get_num_threads()} thread_masks={thread_masks()}",
++        flush=True,
++    )
+ 
+     if enable_profiling:
+         print("Running Profiled run")
+@@ -139,6 +173,8 @@
+     results = result_tensor[:, :, 0].flatten()
+     targets = result_tensor[:, :, 1].flatten()
+ 
++    import sklearn.metrics
++
+     print("\nTotal ROC AUC = ", sklearn.metrics.roc_auc_score(targets, results))
+     print("Verified", flush=True)
+ 
+@@ -152,7 +188,7 @@
+     )
+     print(f"Using {cpus_for_loadgen}, cores for loadgen", flush=True)
+ 
+-    zentorch.utils.thread_bind(range(cpus_for_loadgen))
++    thread_bind(range(cpus_for_loadgen))
+ 
+     print("Loading Dataset", flush=True)
+ 
+@@ -215,9 +251,17 @@
+         for i in range(num_of_instances)
+     ]
+ 
++    print(f"INSTANCES {num_of_instances} cpus_per_instance={cpus_per_instance}", flush=True)
+     print("Starting sub_process", flush=True)
+-    for consumer in consumers:
++    for i, consumer in enumerate(consumers):
++        os.environ["DLRM_INSTANCE_CPUS"] = ",".join(
++            str(cpu)
++            for cpu in range(
++                proc_inst_start_idx[i], proc_inst_start_idx[i] + cpus_per_instance
++            )
++        )
+         consumer.start()
++    os.environ.pop("DLRM_INSTANCE_CPUS", None)
+     print("Started all sub_process", flush=True)
+ 
+     while init_counter.value < num_of_instances:
+diff --git a/ZenDNN_PyTorch_Plugin/benchmark/recsys/dlrmv2/model_loader.py b/ZenDNN_PyTorch_Plugin/benchmark/recsys/dlrmv2/model_loader.py
+
+--- a/ZenDNN_PyTorch_Plugin/benchmark/recsys/dlrmv2/model_loader.py	2026-11-23 23:57:41.433076352 -0700
++++ b/ZenDNN_PyTorch_Plugin/benchmark/recsys/dlrmv2/model_loader.py	2026-11-23 23:57:41.435076395 -0700
+@@ -6,7 +6,10 @@
+ from dlrm_model import DLRMMLPerf
+ import torch
+ import os
+-import zentorch  # noqa: F401
++try:
++    import zentorch  # noqa: F401
++except ImportError:
++    pass
+ 
+ 
+ def get_model():
+diff --git a/ZenDNN_PyTorch_Plugin/benchmark/recsys/dlrmv2/multihot_criteo.py b/ZenDNN_PyTorch_Plugin/benchmark/recsys/dlrmv2/multihot_criteo.py
+
+--- a/ZenDNN_PyTorch_Plugin/benchmark/recsys/dlrmv2/multihot_criteo.py	2026-11-23 23:57:41.440076502 -0700
++++ b/ZenDNN_PyTorch_Plugin/benchmark/recsys/dlrmv2/multihot_criteo.py	2026-11-23 23:57:41.442076545 -0700
+@@ -14,7 +14,6 @@
+ 
+ import torch
+ import numpy as np
+-import sklearn.metrics
+ from typing import Dict, List
+ 
+ from dataset import Dataset
+@@ -551,6 +550,8 @@
+         results, targets = list(zip(*self.results, strict=True))
+         results = np.array(results)
+         targets = np.array(targets)
++        import sklearn.metrics
++
+         self.roc_auc = sklearn.metrics.roc_auc_score(targets, results)
+ 
+         result_dict["good"] = self.good
+diff --git a/ZenDNN_PyTorch/aten/src/ATen/native/EmbeddingBag.cpp b/ZenDNN_PyTorch/aten/src/ATen/native/EmbeddingBag.cpp
+
+index 637c073351f..e7ff5b0b1f1 100644
+--- a/ZenDNN_PyTorch/aten/src/ATen/native/EmbeddingBag.cpp
++++ b/ZenDNN_PyTorch/aten/src/ATen/native/EmbeddingBag.cpp
+@@ -1301,11 +1301,11 @@ _embedding_bag_forward_only_cpu(const Tensor &weight, const Tensor &indices,
+                   const int64_t mode, bool sparse, const std::optional<Tensor>& per_sample_weights_opt, bool include_last_offset,
+                   int64_t padding_idx) {
+ 
+-    /* debug-ss */
++    /* debug-ss
+     {
+         std::cout << "tracing: _embedding_bag_fwd_olny_cpu" << std::endl;
+     }
+-    /* debug-ss */
++    debug-ss */
+ 
+   // See [Note: hacky wrapper removal for optional tensor]
+   c10::MaybeOwned<Tensor> per_sample_weights_maybe_owned = at::borrow_from_optional_tensor(per_sample_weights_opt);
+diff --git a/ZenDNN_PyTorch/aten/src/ATen/native/mkldnn/EmbeddingBag.cpp b/ZenDNN_PyTorch/aten/src/ATen/native/mkldnn/EmbeddingBag.cpp
+
+index 5361db3a73c..19294de673a 100644
+--- a/ZenDNN_PyTorch/aten/src/ATen/native/mkldnn/EmbeddingBag.cpp
++++ b/ZenDNN_PyTorch/aten/src/ATen/native/mkldnn/EmbeddingBag.cpp
+@@ -3,6 +3,7 @@
+ #include <ATen/TensorSubclassLikeUtils.h>
+ #include <ATen/TensorUtils.h>
+ #include <ATen/core/Tensor.h>
++#include <ATen/core/grad_mode.h>
+ #include <ATen/Config.h>
+ #include <ATen/native/EmbeddingBag.h>
+ 
+@@ -26,6 +27,17 @@
+ 
+ namespace at::native {
+ 
++std::tuple<Tensor, Tensor, Tensor, Tensor> _embedding_bag_forward_only_cpu(
++    const Tensor& weight,
++    const Tensor& indices,
++    const Tensor& offsets,
++    bool scale_grad_by_freq,
++    int64_t mode,
++    bool sparse,
++    const std::optional<Tensor>& per_sample_weights,
++    bool include_last_offset,
++    int64_t padding_idx);
++
+ std::tuple<Tensor, Tensor, Tensor, Tensor>
+ _mkldnn_embedding_bag_forward_only_cpu(const Tensor &weight, const Tensor &indices,
+                      const Tensor &offsets, const bool scale_grad_by_freq,
+@@ -40,6 +52,14 @@ _mkldnn_embedding_bag_forward_only_cpu(const Tensor &weight, const Tensor &indic
+     //check_arguments(dense_weight, indices, offsets, mode, per_sample_weights_opt, include_last_offset);
+     check_arguments(weight, indices, offsets, mode, per_sample_weights_opt, include_last_offset);
+ 
++  // ideep::embag builds f32 oneDNN descriptors.  bf16 must stay on the ATen
++  // kernel; sending it through ideep writes past the weight buffer.
++  if (weight.scalar_type() != at::kFloat) {
++    return _embedding_bag_forward_only_cpu(
++        weight, indices, offsets, scale_grad_by_freq, mode, sparse,
++        per_sample_weights_opt, include_last_offset, padding_idx);
++  }
++
+   int64_t num_bags = include_last_offset ? offsets.size(0) - 1 : offsets.size(0);
+   //Tensor output = at::empty({num_bags, dense_weight.sizes()[1]}, dense_weight.options());
+   Tensor output = at::empty({num_bags, weight.sizes()[1]}, weight.options());
+@@ -86,7 +106,16 @@ _mkldnn_embedding_bag_cpu(const Tensor &weight, const Tensor &indices,
+                      const std::optional<Tensor>& per_sample_weights_opt,
+                      bool include_last_offset, int64_t padding_idx_opt) {
+ 
+-  TORCH_CHECK(false, "mkldnn_embedding_bag: not yet implemented");
++  // Inference only: Inductor lowers nn.EmbeddingBag to aten::_embedding_bag
++  // even under no_grad, so this entry point has to reach ideep as well. The
++  // returned offset2bag/bag_size/max_indices are the empty placeholders the
++  // forward-only path produces, so backward is not supported.
++  TORCH_CHECK(
++      !at::GradMode::is_enabled() || !weight.requires_grad(),
++      "mkldnn_embedding_bag: backward is not implemented");
++  return _mkldnn_embedding_bag_forward_only_cpu(
++      weight, indices, offsets, scale_grad_by_freq, mode, sparse,
++      per_sample_weights_opt, include_last_offset, padding_idx_opt);
+ }
+ 
+ } // namespace at::native
+diff --git a/ZenDNN_PyTorch/third_party/ideep/include/ideep/operators/embag.hpp b/ZenDNN_PyTorch/third_party/ideep/include/ideep/operators/embag.hpp
+
+index d40b868..0980d82 100644
+--- a/ZenDNN_PyTorch/third_party/ideep/include/ideep/operators/embag.hpp
++++ b/ZenDNN_PyTorch/third_party/ideep/include/ideep/operators/embag.hpp
+@@ -31,9 +31,9 @@ struct embag {
+                         bool include_last_offset,
+                         int64_t padding_idx) {
+ 
+-        /* debug-ss */
++        /* debug-ss
+         std::cout << "ideep::embag::compute" << std::endl;
+-        /* debug-ss */
++         debug-ss */
+ 
+         auto &eng = engine::cpu_engine();
+         dnnl::stream s(eng);
