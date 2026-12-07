@@ -24,6 +24,7 @@ EXPECTED_PATCHES = [
     "GatedDeltaNet",
     "CPUSamplingWarmup",
     "Da8w8Prepack",
+    "Da8w4Prepack",
 ]
 
 # Backports and shims that vLLM now does natively; they must stay gone.

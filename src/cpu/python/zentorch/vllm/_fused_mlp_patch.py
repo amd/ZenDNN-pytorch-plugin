@@ -45,6 +45,8 @@ _TARGET_MODULE = "vllm.model_executor.model_loader.base_loader"
 
 _FP_WEIGHT_DTYPES = (torch.float32, torch.bfloat16)
 _QUANT_SCALE_DTYPES = (torch.float32, torch.bfloat16)
+# Quantized weights: int8 for DA8W8, and int32 [N, K/8] for packed DA8W4.
+_QUANT_WEIGHT_DTYPES = (torch.int8, torch.int32)
 
 
 # ---------------------------------------------------------------------------
@@ -61,7 +63,7 @@ def _get_activation_string(act_fn) -> Optional[str]:
 
 def _should_use_fused_ffn(activation: str, dtype: torch.dtype) -> bool:
     """Fuse fp32/bf16, DA8W8 and DA8W4 with a gated activation."""
-    if dtype not in (*_FP_WEIGHT_DTYPES, torch.int8):
+    if dtype not in (*_FP_WEIGHT_DTYPES, *_QUANT_WEIGHT_DTYPES):
         return False
     if activation not in _SUPPORTED_MOE_ACTIVATIONS:
         return False
@@ -107,10 +109,13 @@ def _unwrap_proj_weight(
     """Return ``(weight_2d, scale_or_None)`` for fused FFN, or ``(None, None)``.
 
     Compressed-tensors W8A8 -> int8 ``weight`` plus a per-channel scale.
-    DA8W4 -> packed int8 ``[N, K/2]`` plus a ``[G, N]`` scale.
+    DA8W4 -> packed int32 ``[N, K/8]`` plus a ``[G, N]`` scale.
     Floating-point weights return ``(weight, None)``. Quantized weights with
     an unusable scale are rejected here, before DA8W4 packs them.
     """
+    # A prepacked (blocked) DA8W8 or DA8W4 weight can't be read as a plain one.
+    if getattr(linear, "_zentorch_weight_prepacked", False):
+        return None, None
     # DA8W4 is packed here instead of in vLLM's sweep, which then skips it.
     # vLLM's ZentorchWNA16LinearKernel checks eligibility and packs in one
     # call, and returns False with the layer untouched when not eligible.
@@ -294,7 +299,7 @@ def dispatch_cpu_fused_mlp(
 
         force_bf16 = False
         weight_dtype = w13_data.dtype
-        if weight_dtype == torch.int8:
+        if weight_dtype in _QUANT_WEIGHT_DTYPES:
             w13_scale = _normalize_scale(w13_scale)
             w2_scale = _normalize_scale(w2_scale)
             force_bf16 = True

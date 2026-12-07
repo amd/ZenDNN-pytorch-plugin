@@ -98,7 +98,7 @@ The regime is inferred from the weight, not from a flag: `check_weight_and_infer
 | `dtypes.wei` | `s4` | `f4_e2m1` |
 | Weight scale | per-group `[G, N]` f32/bf16 | per-group `[G, N]` `float8_e8m0fnu`, `G = K/32` |
 | Source scale | follows the weight scale's dtype, as the DLP backend requires | always **f32** — E8M0 is not a source-scale type, and only the custom kernel serves this regime |
-| Prepacked weight | refused | refused |
+| Prepacked weight | accepted (int32 `[N, K/8]` from `zentorch_weight_prepack_for_s4_linear`) | refused |
 
 Three checks run even with `ZENTORCH_ENABLE_CHECKS=0`: the input must be bf16 and `weight.size(1) * 2` must equal `K`, because any other container would be read as E2M1 codes and produce plausible-looking output; and the scale must be `[G, N]`, because the scale descriptor takes its `N` from the weight. With `ZENTORCH_ENABLE_CHECKS=1` the scale must also be `float8_e8m0fnu`, as in the grouped op; with checks off, a scale the MXFP4 kernel cannot read fails the ZenDNN call. See [zentorch_group_matmul.md §6.4](./zentorch_group_matmul.md#64-dynamic-quantization--da8w8-da8w4-and-mxfp4) for the same regimes in the grouped op, and [DA8W4_design.md](./DA8W4_design.md) for DA8W4.
 

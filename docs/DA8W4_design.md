@@ -52,10 +52,11 @@ pays off as batch grows.
 ```
 torch.ops.zentorch.zentorch_dynamic_qlinear(
     input,          # torch.bfloat16, shape [M, K] or [*, K]
-    weight,         # DA8W4: packed s4, int8 [N, K/2] (or int32 [N, K/8])
+    weight,         # DA8W4: packed s4, int32 [N, K/8] (or int8 [N, K/2])
     weight_scales,  # torch.float32 / torch.bfloat16, shape {G, N} (per-group)
     bias,           # torch.float32 / torch.bfloat16 or None
-    *, zentorch_op_name='zentorch::zentorch_dynamic_qlinear'
+    *, is_weight_prepacked=False,  # True for a zentorch_weight_prepack_for_s4_linear result
+    zentorch_op_name='zentorch::zentorch_dynamic_qlinear'
 ) -> Tensor         # torch.bfloat16, shape [*, N]
 ```
 
@@ -64,27 +65,28 @@ tensor (int8 `[N, K/2]` or int32 `[N, K/8]`); an int8 `[N, K]` weight runs DA8W8
 This document covers the DA8W4 (packed-s4) path.
 
 An **out variant** is also registered for buffer reuse / Inductor+AOTI memory
-planning; it writes the same result into a caller-provided `out` tensor. Per the
-repo convention, `out` is the first argument (mutable, `Tensor(a!)`) and the op
-returns nothing (`-> ()`):
+planning; it writes the same result into a caller-provided `out` tensor. `out`
+is the last keyword argument (mutable, `Tensor(a!)`) and the op returns nothing
+(`-> ()`):
 
 ```
 torch.ops.zentorch.zentorch_dynamic_qlinear.out(
-    out,            # torch.bfloat16, contiguous, shape [*, N] (mutated in place)
     input, weight, weight_scales, bias=None, *,
-    zentorch_op_name='zentorch::zentorch_dynamic_qlinear',
+    is_weight_prepacked=False,
+    zentorch_op_name='zentorch::zentorch_dynamic_qlinear.out',
+    out,            # torch.bfloat16, contiguous, shape [*, N] (mutated in place)
 ) -> ()             # no return; result written into `out`
 ```
 
 ### 3.2 Weight packing
 
-No DA8W4-specific packing op is added. The existing WOQ repack is reused and its
-int32 output reinterpreted as int8 (see §6.2):
+No DA8W4-specific packing op is added. The existing WOQ repack is reused and
+its output is used as is (see §6.2):
 
 ```
 torch.ops.zentorch.zentorch_woq_repack_weight(
     unpacked_weight   # torch.int8, shape [N, K], signed values in [-8, 7]
-).view(torch.int8)    # torch.int8, shape [N, K/2] (2 nibbles per byte)
+)                     # torch.int32, contiguous [N, K/8] (8 nibbles per int32)
 ```
 
 ## 4. Parameters
@@ -95,6 +97,7 @@ torch.ops.zentorch.zentorch_woq_repack_weight(
 | `weight` | Tensor (int32) | Symmetric s4 weight, 8 int4 packed per int32, shape `[N, K/8]` (`[out, in]` orientation). |
 | `weight_scales` | Tensor (f32/bf16) | Per-group weight scales of shape `{G, N}`, where `G = K / group_size` |
 | `bias` | Tensor? (f32/bf16) | Optional bias vector of shape `[N]` |
+| `is_weight_prepacked` | bool | `True` when `weight` is the result of `zentorch_weight_prepack_for_s4_linear` (§6.5). Default `False` |
 | `zentorch_op_name` | str | Operator name for profiling/tracing |
 
 The mode (DA8W8 vs DA8W4) is not a parameter — it is inferred from `weight`'s
@@ -148,12 +151,19 @@ zentorch_dynamic_qlinear(packed s4 weight)   # Public API entry point (DA8W4 inf
 The DA8W4 kernel reads the weight as raw **s4, 2 nibbles per byte** (low nibble =
 first element, signed two's-complement `[-8, 7]`, no `+8` offset). This is
 byte-for-byte identical to the existing WOQ repack output: `zentorch_woq_repack_weight`
-packs 8 int4 per int32 as `(val_i & 0xF) << (4*i)`, which on little-endian
-(x86/Zen) is the same byte stream as the s4 layout. So its int32 `[N, K/8]`
-output needs no separate packing op — and since the bytes are identical, the
-kernel accepts either the int32 `[N, K/8]` weight or its int8 `[N, K/2]` view
-(`.view(torch.int8)`); the vLLM path passes the int8 view. No transpose is
-needed — the `[N, K-dim]` orientation is consumed directly with `transB=true`.
+packs 8 int4 per int32 as `(val_i & 0xF) << (4*i)`. In each byte the low nibble
+is the even K index and the high nibble is the odd one, and on little-endian
+(x86/Zen) this is the same byte stream as the s4 layout. So the contiguous int32
+`[N, K/8]` output needs no separate packing op.
+
+DA8W4 (`zentorch_dynamic_qlinear`) takes this buffer as is, with no
+`.view(torch.int8)`. The `[N, K-dim]` orientation is consumed directly with
+`transB=true`. `zentorch_dynamic_qlinear` still accepts the int8 `[N, K/2]` view
+of the same bytes.
+
+vLLM's in-tree DA8W4 kernel (0.33, 0.34 and `main`, `mixed_precision/zentorch.py`)
+still views the result as int8; the plugin's `_da8w4_prepack_patch.py` turns it
+back into int32. Drop that once the kernel stores the repack result as is.
 
 ### 6.3 ZenDNN LowOHA Integration
 
@@ -175,6 +185,42 @@ The operator uses the `matmul_direct` API with:
 caches the s4→s8 widened + reordered weight after the first call (dedicated
 DA8W4 cache).
 
+### 6.5 Load-time weight prepack
+
+`zentorch_weight_prepack_for_s4_linear(weight, group_size)`
+runs the one-time AOCL-DLP blocked reorder of the int32 `[N, K/8]` weight and
+returns a tensor with the same shape and strides. `group_size` is required:
+`K / G` for the per-group scale `{G, N}`; `0` or `K` means one group over K, as
+in ZenDNN. Hand the result to
+`zentorch_dynamic_qlinear(..., is_weight_prepacked=True)`.
+
+The plugin does this at load time (`_da8w4_prepack_patch.py`) unless
+`VLLM_ZENTORCH_WEIGHT_PREPACK=0`, the same switch as the DA8W8 prepack. Layers
+that the fused MLP patch takes over are not prepacked: it concatenates the gate
+and up weights, which needs the plain packed layout. With the default
+`ZENTORCH_FUSED_FFN=2`, the gated-activation graph fusion takes a prepacked
+DA8W8 or DA8W4 gate/up weight: ZenDNN unreorders it into its custom-kernel
+layout and caches that copy. With ZenDNN's matmul weight cache off it cannot,
+so the fusion leaves a prepacked gate/up unfused and warns. The pass asks ZenDNN
+for the resolved setting (`zentorch_zendnn_weight_cache_enabled`), which covers
+`ZENDNNL_MATMUL_WEIGHT_CACHE=0`, `ZENDNNL_LRU_CACHE_CAPACITY=0`,
+`ZENDNNL_CACHE_OFF=1` and `ZENDNNL_CONFIG_FILE`. The decision is made when the
+graph is compiled, so a compiled graph should not be reused with a different
+ZenDNN cache setting, and `zentorch_linear_gated_act` is not meant to be called
+directly with a prepacked weight. Layerwise weight
+reload of a prepacked layer raises an error. With `VLLM_RELOAD_MODE=direct` the
+prepack is skipped (DA8W8 and DA8W4): a direct reload writes the checkpoint back
+into the weight's storage and reruns weight processing, which would not prepack
+it again. vLLM does not reload a DA8W4 layer in either mode, with or without
+prepack: its kernel skips a layer it already processed
+(`_zentorch_processed_weights`), and neither reload clears that flag, so the
+reloaded checkpoint bytes are never repacked.
+
+With `ZENDNNL_MATMUL_WEIGHT_CACHE=0` the unprepacked path reorders the weight on
+every call; the prepacked path does not. With the default weight cache, ZenDNN's
+custom-kernel route for W4A8 unpacks a prepacked weight again and caches its own
+copy, so prepack saves nothing there.
+
 ## 7. vLLM Integration
 
 DA8W4 is wired into vLLM through `ZentorchWNA16LinearKernel`, selected by
@@ -186,8 +232,9 @@ to W4A16 automatically (see below).
 
 - **`process_weights_after_loading`**: when DA8W4-eligible (DA8W4 not disabled,
   symmetric `uint4b8`, no `g_idx`, bf16 activations, `group_size % 4 == 0`),
-  unpack the checkpoint int4 → repack to s4 `[N, K/2]` via
-  `zentorch_woq_repack_weight(...).view(torch.int8)`, and transpose scales
+  unpack the checkpoint int4 → repack to s4 via
+  `zentorch_woq_repack_weight(...)` (int32 `[N, K/8]`, kept as is by the
+  `_da8w4_prepack_patch.py` plugin patch), and transpose scales
   `[N, G] → {G, N}` (bf16). Otherwise fall back to the W4A16 WOQ path (or
   `super()`).
 - **`apply_weights`**: cast activation to bf16 and call
@@ -198,7 +245,7 @@ to W4A16 automatically (see below).
 | Feature | `zentorch_dynamic_qlinear` (DA8W8, int8 `[N, K]`) | `zentorch_dynamic_qlinear` (DA8W4, packed s4) |
 |---------|---------------------------------|----------------------------------|
 | Input dtype | bf16 or f32 | bf16 only (f32 rejected) |
-| Weight dtype / layout | int8, `[N, K]` | packed s4: int8 `[N, K/2]` or int32 `[N, K/8]` |
+| Weight dtype / layout | int8, `[N, K]` | packed s4: int32 `[N, K/8]` (or its int8 `[N, K/2]` view) |
 | Weight scales | per-channel `{1, N}` | per-group `{G, N}` |
 | Source quantization | dynamic per-token s8 | dynamic per-token s8 |
 | Compute | s8×s8 | s8×s8 (s4 widened to s8) |

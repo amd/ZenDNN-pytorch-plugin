@@ -869,7 +869,9 @@ print(llm.generate('Hello, world!'))
     `torch.compile(backend="zentorch")` outside vLLM). Only bf16, DA8W8 and
     DA8W4 gate/up projections without a bias, on 2-D activations, are fused:
     ZenDNN writes the `[M, I]` output directly only on routes that fail for
-    fp32, and for a gate/up bias at prompt-sized M.
+    fp32, and for a gate/up bias at prompt-sized M. Prepacked gate/up weights
+    are fused too (ZenDNN unreorders and caches them), except with the ZenDNN
+    weight cache off, where they stay unfused with a warning.
   - Any other value raises an error.
 
 **Runtime Control**:

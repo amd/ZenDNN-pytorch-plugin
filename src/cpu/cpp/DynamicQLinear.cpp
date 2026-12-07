@@ -99,10 +99,6 @@ static void zentorch_dynamic_qlinear_impl(
   ZENTORCH_LOG(INFO) << "result dimensions: ["
                      << c10::Join(", ", result_2d.sizes()) << "]";
 
-  // Four-bit either way: neither DA8W4 nor E2M1 accepts a prepacked weight.
-  check_prepacked_weight_is_da8w8(is_weight_prepacked, is_da8w4 || is_e2m1,
-                                  "zentorch_dynamic_qlinear");
-
   const int64_t M = input_2d.size(0);
   const int64_t K = input_2d.size(1);
   // Weight is [N, K-dim]; N = size(0) for all modes.
@@ -197,6 +193,10 @@ static void dispatch_dynamic_qlinear(
   const bool is_e2m1 = is_e2m1_weight(weight);
   if (is_e2m1) {
     check_e2m1_qlinear(input, weight, weight_scales);
+    ZENTORCH_CHECK(!is_weight_prepacked,
+                   "zentorch_dynamic_qlinear: prepacked E2M1 (MXFP4) weights "
+                   "are not supported; prepacked weights are supported for "
+                   "DA8W8 (int8) and DA8W4 (packed s4).");
   }
   // Infers the mode and validates the weight dtype/shape in one step; a uint8
   // weight returns early, so E2M1 stays its own regime. An int8 activation
@@ -227,8 +227,9 @@ static void dispatch_dynamic_qlinear(
   // but correct one. We accept this because the compiled path is already safe
   // (lowering require_contiguous) and every frontend is expected to uphold the
   // contract. `input` falls under the same contract: the caller (lowering or
-  // vLLM's DA8W8 prepack patch, vllm/_da8w8_prepack_patch.py) makes it
-  // contiguous; dispatch_dynamic_qlinear checks it even with checks disabled.
+  // vLLM's DA8W8 and DA8W4 prepack patches, vllm/_da8w8_prepack_patch.py and
+  // vllm/_da8w4_prepack_patch.py) makes it contiguous;
+  // dispatch_dynamic_qlinear checks it even with checks disabled.
   if (zentorch_checks_enabled()) {
     // weight_scales contiguity is checked with its dtype in
     // check_valid_common_dtypes_for_qlinear.

@@ -90,15 +90,27 @@ def _half(linear):
     return CallFunction(aten.slice.Tensor, linear, Arg(), Arg(), Arg())
 
 
+def _zendnn_weight_cache_off():
+    # ZenDNN's resolved setting covers ZENDNNL_CACHE_OFF and
+    # ZENDNNL_CONFIG_FILE as well as the per-cache env vars.
+    return not torch.ops.zentorch.zentorch_zendnn_weight_cache_enabled()
+
+
+# lru_cache: warn once per process, not once per matched gate/up linear.
+@functools.lru_cache(None)
+def _warn_prepacked_gate_up_unfused():
+    logger.warning(
+        "ZenDNN matmul weight cache is off: prepacked gate/up linears are "
+        "left unfused from their gated activation."
+    )
+
+
 def _is_gate_up_halves(match):
-    # A prepacked DA8W8 weight (the weight prepack pass prepacks frozen
-    # zentorch_dynamic_qlinear weights) runs on a ZenDNN route with no fused
-    # gated-activation writer for the tight [M, I] output, so a prepacked
-    # quantized gate/up stays unfused.
-    if (
-        match.kwargs.get("weight_scales") is not None
-        and match.kwargs["is_weight_prepacked"]
-    ):
+    # ZenDNN fuses a prepacked gate/up weight by unreordering it into its
+    # custom-kernel layout and caching that copy, which it cannot do with the
+    # weight cache off.
+    if match.kwargs["is_weight_prepacked"] and _zendnn_weight_cache_off():
+        _warn_prepacked_gate_up_unfused()
         return False
     # zentorch_linear_gated_act has no MXFP4 route, and uint8 is not one of the
     # containers it infers a regime from, so it would read E2M1 codes as s8.

@@ -12,7 +12,6 @@ sys.path.append(str(Path(__file__).parent.parent))
 from unittest_utils import (  # noqa: E402
     WOQTestCase,
     has_zentorch,
-    zentorch,
     run_tests,
     WOQ_INT4_BATCH_RANGE,
     WOQ_INT4_IN_FEATURES_MULT_OPT,
@@ -23,15 +22,15 @@ from unittest_utils import (  # noqa: E402
 
 @unittest.skipIf(not has_zentorch, "ZENTORCH is not installed")
 class Test_DA8W4_DynamicQuantLinear(WOQTestCase):
-    """DA8W4 path of zentorch_dynamic_qlinear (inferred from packed int8 weight):
+    """DA8W4 path of zentorch_dynamic_qlinear (inferred from the packed s4 weight):
 
     dynamic per-token s8 activation x symmetric per-group s4 weight. Uses the
     same per-group int4 shape sweep as the WOQ int4 tests
     (group_size in {128, 256}, in_features in {256, 512, 1024}); both satisfy
     the kernel's (K/G) % 4 == 0 and the reused WOQ-repack's K % 8 == 0. The s4
     weight is packed exactly as the vLLM integration does -- by reusing
-    zentorch_woq_repack_weight (8 int4 / int32) and reinterpreting the result as
-    int8 [N, K/2] -- and validated against a dequant reference.
+    zentorch_woq_repack_weight (8 int4 / int32, contiguous [N, K/8]) -- and
+    validated against a dequant reference.
     """
 
     def setUp(self):
@@ -79,7 +78,7 @@ class Test_DA8W4_DynamicQuantLinear(WOQTestCase):
     )
     @torch.inference_mode()
     def test_da8w4_per_group(self, freeze_opt, cpp_wrapper):
-        if not zentorch._C.is_avx512_supported():
+        if not torch.ops.zentorch.zentorch_is_avx512_supported():
             self.skipTest("AVX512 not supported")
 
         weight = self.data.woq_weight  # [N, K] bf16
@@ -92,11 +91,8 @@ class Test_DA8W4_DynamicQuantLinear(WOQTestCase):
         )
         n, k = w_s4.shape
 
-        # Pack the s4 weight using the WOQ repack (8 int4 per int32) and
-        # reinterpret the int32 [N, K/8] result as int8 -> [N, K/2].
-        packed = torch.ops.zentorch.zentorch_woq_repack_weight(w_s4).view(
-            torch.int8
-        )  # [N, K/2]
+        # Pack the s4 weight using the WOQ repack (8 int4 per int32).
+        packed = torch.ops.zentorch.zentorch_woq_repack_weight(w_s4)  # [N, K/8]
         # Keep the const weight alive so its buffer isn't reused by a later
         # example (see setUp) -- avoids stale weight-cache hits.
         self._packed_keepalive.append(packed)
@@ -110,7 +106,7 @@ class Test_DA8W4_DynamicQuantLinear(WOQTestCase):
         ref = ref.reshape(input_nd.shape[:-1] + (n,))
 
         # Warm-up primes the const-weight reorder cache; verify the 2nd call.
-        # DA8W4 is inferred from the packed int8 [N, K/2] weight (no selector).
+        # DA8W4 is inferred from the packed int32 [N, K/8] weight (no selector).
         torch.ops.zentorch.zentorch_dynamic_qlinear(
             input_nd,
             packed,
@@ -126,6 +122,62 @@ class Test_DA8W4_DynamicQuantLinear(WOQTestCase):
 
         self.assertEqual(out.dtype, torch.bfloat16)
         self.assertEqual(ref, out.float(), atol=2e-2, rtol=2e-2)
+
+        prepacked = torch.ops.zentorch.zentorch_weight_prepack_for_s4_linear(
+            packed, group_size
+        )
+        self._packed_keepalive.append(prepacked)
+        self.assertEqual(prepacked.shape, packed.shape)
+        self.assertEqual(prepacked.stride(), packed.stride())
+        self.assertEqual(prepacked.dtype, packed.dtype)
+
+        # Blocking only reorders bytes, so plain and prepacked agree exactly.
+        out_prepacked = torch.ops.zentorch.zentorch_dynamic_qlinear(
+            input_nd, prepacked, weight_scales, bias, is_weight_prepacked=True
+        )
+        self.assertEqual(out, out_prepacked, atol=0, rtol=0)
+
+        # A prefill-size M (WOQ_INT4_BATCH_RANGE stops at 8). With the weight
+        # cache on, both paths run ZenDNN's INT4 custom kernel (the prepacked
+        # weight is unreordered and cached) and agree exactly. With it off,
+        # the prepacked weight runs AOCL-DLP's aocl_gemm_s8s4s32obf16 instead,
+        # whose rounding differs, so each is checked against the reference.
+        prefill = torch.randn(
+            512, k, generator=torch.Generator().manual_seed(0)
+        ).to(torch.bfloat16)
+        prefill_ref = torch.matmul(self._qdq_src(prefill.float(), dim=1), dq_weight.t())
+        if bias is not None:
+            prefill_ref = prefill_ref + bias.float()
+        prefill_plain = torch.ops.zentorch.zentorch_dynamic_qlinear(
+            prefill, packed, weight_scales, bias
+        )
+        prefill_prepacked = torch.ops.zentorch.zentorch_dynamic_qlinear(
+            prefill, prepacked, weight_scales, bias, is_weight_prepacked=True
+        )
+        self.assertEqual(prefill_ref, prefill_plain.float(), atol=2e-2, rtol=2e-2)
+        if torch.ops.zentorch.zentorch_zendnn_weight_cache_enabled():
+            self.assertEqual(prefill_plain, prefill_prepacked, atol=0, rtol=0)
+        else:
+            self.assertEqual(
+                prefill_ref, prefill_prepacked.float(), atol=2e-2, rtol=2e-2
+            )
+
+    @torch.inference_mode()
+    def test_da8w4_prepack_rejects_bad_input(self):
+        packed = torch.zeros(32, 16, dtype=torch.int32)  # N=32, K=128
+        op = torch.ops.zentorch.zentorch_weight_prepack_for_s4_linear
+        with self.assertRaisesRegex(RuntimeError, "invalid s4 group_size"):
+            op(packed, 2)  # divides K, not a multiple of 4
+        with self.assertRaisesRegex(RuntimeError, "invalid s4 group_size"):
+            op(packed, 96)  # does not divide K
+        # 0 means one group over K, as in ZenDNN.
+        self.assertEqual(op(packed, 0), op(packed, 128), atol=0, rtol=0)
+        with self.assertRaisesRegex(RuntimeError, "must be 2D"):
+            op(packed.reshape(-1), 32)
+        with self.assertRaisesRegex(RuntimeError, "int32 \\[N, K/8\\]"):
+            op(packed.view(torch.int8), 32)  # the int8 [N, K/2] view
+        with self.assertRaisesRegex(RuntimeError, "contiguous"):
+            op(packed.t(), 32)
 
 
 if __name__ == "__main__":

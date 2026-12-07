@@ -68,7 +68,7 @@ When both vLLM and the `zentorch` package are installed, vLLM automatically dete
 │  Monkey Patches (applied early)                             │
 │  ├── FusedMLP, SDPA, GDN, sampling warmup                   │
 │  ├── CompressedTensors W8A8 MoE → zentorch int8 MoE         │
-│  └── DA8W8 linear → load-time weight prepack                │
+│  └── DA8W8 / DA8W4 linear → load-time weight prepack        │
 ├─────────────────────────────────────────────────────────────┤
 │  torch.compile (inductor + zentorch optimize_pass)          │
 │  └── Replaces aten ops with zentorch ops (mm, embedding)    │
@@ -146,7 +146,7 @@ No code changes are required. Once installed, simply run your vLLM inference wor
 
 ### Environment Configuration
 
-> **Note:** DA8W8 load-time weight prepack is on by default. Set `VLLM_ZENTORCH_WEIGHT_PREPACK=0` to turn it off, for example to use layerwise weight reload, which raises an error on a prepacked DA8W8 layer.
+> **Note:** DA8W8 and DA8W4 load-time weight prepack is on by default. Set `VLLM_ZENTORCH_WEIGHT_PREPACK=0` to turn it off. Layerwise weight reload raises an error on a prepacked layer; for DA8W8, turn prepack off to reload. With `VLLM_RELOAD_MODE=direct` the prepack is skipped, since a direct reload reruns weight processing on the checkpoint bytes. DA8W4 layers are not reloaded in either mode, with or without prepack: vLLM skips a layer it already processed, so the reloaded checkpoint bytes are never repacked. With `ZENTORCH_FUSED_FFN=2` (the default), prepacked gate/up projections are still fused with their gated activation, provided the ZenDNN weight cache is on (it is by default). The fusion is decided when the graph is compiled, so after changing a ZenDNN cache setting, clear the compilation caches (see [Stale Compilation Cache](#stale-compilation-cache)) or set `TORCHINDUCTOR_FORCE_DISABLE_CACHES=1`.
 
 #### Environment Variables
 
@@ -263,9 +263,9 @@ If you don't see "Platform plugin zentorch is activated":
 
 ### Stale Compilation Cache
 
-After updating zentorch, clear the inductor cache:
+After updating zentorch or changing a ZenDNN cache setting, clear the vLLM and inductor caches:
 ```bash
-rm -rf ~/.cache/torch_inductor /tmp/torchinductor_*
+rm -rf ~/.cache/vllm/torch_compile_cache ~/.cache/torch_inductor /tmp/torchinductor_*
 ```
 
 ---

@@ -41,6 +41,16 @@ ATOL, RTOL = default_tolerance(torch.bfloat16)
 # zentorch reads once at startup.
 CHECKS_ENABLED = os.environ.get("ZENTORCH_ENABLE_CHECKS") == "1"
 
+# ZenDNN fuses a prepacked weight by unreordering it into its custom-kernel
+# layout and caching that copy, so prepacked cases need its weight cache on.
+if has_zentorch:
+    from zentorch._linear_gated_act_fusion import _zendnn_weight_cache_off
+
+    WEIGHT_CACHE_OFF = _zendnn_weight_cache_off()
+else:
+    WEIGHT_CACHE_OFF = False
+NEEDS_WEIGHT_CACHE = "prepacked weights need the ZenDNN weight cache"
+
 DA8W4_SHAPES = {
     "hidden_list": GROUP_MATMUL_DA8W4_HIDDEN_VALUES,
     "inter_list": GROUP_MATMUL_DA8W4_INTER_VALUES,
@@ -92,6 +102,7 @@ class Test_Linear_Gated_Act(GroupMatmulTestCase):
                     self.assertFalse(torch.isnan(output).any())
                     self.assertEqual(output.float(), ref, atol=ATOL, rtol=RTOL)
 
+    @unittest.skipIf(WEIGHT_CACHE_OFF, NEEDS_WEIGHT_CACHE)
     @GroupMatmulTestCase.hypothesis_params_group_matmul_itr(
         dtype_list=supported_dtypes_bf16, bias_opt_list=[False],
     )
@@ -178,6 +189,8 @@ class Test_Linear_Gated_Act(GroupMatmulTestCase):
             for out_variant, is_prepacked in (
                 (False, False), (True, False), (False, True), (True, True)
             ):
+                if is_prepacked and WEIGHT_CACHE_OFF:
+                    continue
                 with self.subTest(
                     activation=activation,
                     out_variant=out_variant,
@@ -204,20 +217,42 @@ class Test_Linear_Gated_Act(GroupMatmulTestCase):
     def test_linear_gated_act_da8w4(self, dtype):
         quant = self.data.group_matmul_quant_moe_data
         x = quant["inputs"][0]
-        w13 = quant["w13_packed"][0]
+        w13 = quant["w13_packed"][0].view(torch.int32)  # [2I, K/8]
         w13_scale = quant["w13_scales"][0]  # per-group [G, 2I]
-        for activation in GATED_ACTIVATIONS:
-            ref = self._apply_gated_activation(
-                dynamic_quant_dequant_per_token(x) @ quant["dq_w13"][0].t(), activation
+        hidden = x.shape[1]
+        prepacked = torch.ops.zentorch.zentorch_weight_prepack_for_s4_linear(
+            w13.clone(), hidden // w13_scale.shape[0]
+        )
+        # int8 [2I, K/2] is the layout the vLLM plugin passes; int32 [2I, K/8]
+        # is the one it prepacks.
+        cases = (
+            ("int32", False, lambda: w13.clone()),
+            ("int8", False, lambda: w13.view(torch.int8).clone()),
+            ("prepacked", True, lambda: prepacked),
+        )
+        gen = torch.Generator().manual_seed(0)
+        # Decode- and prompt-sized calls.
+        for m in (1, 32, x.shape[0], 512):
+            x_m = (
+                x if m == x.shape[0]
+                else torch.randn(m, hidden, generator=gen).to(torch.bfloat16)
             )
-            # int8 [2I, K/2] is the layout the vLLM plugin passes.
-            for container in (torch.int32, torch.int8):
-                _clear_weight_cache()
-                output = self._run_op(
-                    x, w13.view(container).clone(), activation, weight_scales=w13_scale
+            for activation in GATED_ACTIVATIONS:
+                ref = self._apply_gated_activation(
+                    dynamic_quant_dequant_per_token(x_m) @ quant["dq_w13"][0].t(),
+                    activation,
                 )
-                self.assertFalse(torch.isnan(output).any(), activation)
-                self.assertEqual(output.float(), ref, atol=ATOL, rtol=RTOL)
+                for name, is_prepacked, weight in cases:
+                    if is_prepacked and WEIGHT_CACHE_OFF:
+                        continue
+                    with self.subTest(m=m, activation=activation, weight=name):
+                        _clear_weight_cache()
+                        output = self._run_op(
+                            x_m, weight(), activation, weight_scales=w13_scale,
+                            is_weight_prepacked=is_prepacked,
+                        )
+                        self.assertFalse(torch.isnan(output).any())
+                        self.assertEqual(output.float(), ref, atol=ATOL, rtol=RTOL)
 
     @GroupMatmulTestCase.hypothesis_params_group_matmul_itr(
         dtype_list=supported_dtypes_bf16, bias_opt_list=[False], **DA8W4_SHAPES,
@@ -231,7 +266,6 @@ class Test_Linear_Gated_Act(GroupMatmulTestCase):
         # Rejected regardless of ZENTORCH_ENABLE_CHECKS, as in
         # zentorch_dynamic_qlinear.
         cases = {
-            "prepacked DA8W4": (x, w13, {"is_weight_prepacked": True}),
             "packing mismatch": (x[:, : x.shape[1] // 4].contiguous(), w13, {}),
         }
         if CHECKS_ENABLED:
@@ -259,6 +293,8 @@ class Test_Linear_Gated_Act(GroupMatmulTestCase):
         hidden, inter = 2048, 512
         w13 = torch.randn(2 * inter, hidden, dtype=torch.bfloat16) * 0.05
         for prepacked in (False, True):
+            if prepacked and WEIGHT_CACHE_OFF:
+                continue
             with self.subTest(prepacked=prepacked):
                 weight = (
                     torch.ops.zentorch.zentorch_weight_prepack_for_linear(w13)

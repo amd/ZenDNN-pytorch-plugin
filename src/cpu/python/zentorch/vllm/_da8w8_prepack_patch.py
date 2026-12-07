@@ -19,27 +19,14 @@ from vllm.logger import init_logger
 
 from zentorch._utils import counters
 from zentorch.vllm._import_hook import patch_now_or_on_import
+from zentorch.vllm._weight_prepack_common import (
+    layer_is_reloading,
+    prepack_enabled,
+)
 
 logger = init_logger(__name__)
 
 _TARGET_MODULE = "vllm.model_executor.kernels.linear.scaled_mm.zentorch"
-
-
-def _prepack_enabled() -> bool:
-    """Same knob as vLLM's bf16 Zen prepack; ``VLLM_ZENTORCH_WEIGHT_PREPACK=0`` opts out."""
-    from vllm import envs
-
-    return bool(envs.VLLM_ZENTORCH_WEIGHT_PREPACK)
-
-
-def _layer_is_reloading(layer: torch.nn.Module) -> bool:
-    """True while vLLM layerwise reload is copying into saved kernel tensors."""
-    try:
-        from vllm.model_executor.model_loader.reload.layerwise import LAYERWISE_INFO
-    except ImportError:
-        return False
-    info = LAYERWISE_INFO.get(layer)
-    return info is not None and info.kernel_tensors is not None
 
 
 def _do_patch_da8w8_prepack() -> bool:
@@ -71,7 +58,7 @@ def _do_patch_da8w8_prepack() -> bool:
 
     def _patched_process(self, layer):
         # Reload copy_() writes only the [N, K] view into the packed storage.
-        if getattr(layer, "_zentorch_weight_prepacked", False) and _layer_is_reloading(
+        if getattr(layer, "_zentorch_weight_prepacked", False) and layer_is_reloading(
             layer
         ):
             raise RuntimeError(
@@ -84,7 +71,7 @@ def _do_patch_da8w8_prepack() -> bool:
         # vllm#57873 sets this itself; the blocked weight still looks like int8 [N, K].
         if getattr(layer, "_zentorch_weight_prepacked", False):
             return
-        if not _prepack_enabled():
+        if not prepack_enabled():
             return
 
         w_q_name = self.layer_param_names[0]

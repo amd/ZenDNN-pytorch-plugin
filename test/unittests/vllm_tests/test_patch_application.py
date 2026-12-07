@@ -42,6 +42,10 @@ _PATCH_TARGETS = [
      "vllm.model_executor.kernels.linear.scaled_mm.zentorch",
      "ZentorchInt8ScaledMMLinearKernel", "_zentorch_da8w8_prepack_patched",
      "process_weights_after_loading"),
+    ("Da8w4Prepack",
+     "vllm.model_executor.kernels.linear.mixed_precision.zentorch",
+     "ZentorchWNA16LinearKernel", "_zentorch_da8w4_prepack_patched",
+     "process_weights_after_loading"),
 ]
 
 

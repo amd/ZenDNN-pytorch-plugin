@@ -5,6 +5,7 @@
 
 import copy
 import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -46,6 +47,14 @@ supported_dtypes_bf16 = [d for d in supported_dtypes if d == "bfloat16"]
 FUSED = "zentorch_linear_gated_act"
 
 QUANT_ATOL, QUANT_RTOL = default_tolerance(torch.bfloat16)
+
+# A prepacked gate/up is fused only with the ZenDNN weight cache on.
+if has_zentorch:
+    from zentorch._linear_gated_act_fusion import _zendnn_weight_cache_off
+
+    WEIGHT_CACHE_OFF = _zendnn_weight_cache_off()
+else:
+    WEIGHT_CACHE_OFF = False
 
 DA8W4_SHAPES = {
     "hidden_list": GROUP_MATMUL_DA8W4_HIDDEN_VALUES,
@@ -161,6 +170,7 @@ class Custom_Model_QLinear_Gated_Act(nn.Module):
     def __init__(self, hidden, w13, w13_scale, dtype, bias=None):
         super().__init__()
         self.inter = w13.shape[0] // 2
+        self.prepacked = False
         # Own copies: ZenDNN's default weight cache may reorder a plain weight
         # buffer in place, and the test data is reused across cases.
         self.w13 = nn.Parameter(w13.clone(), requires_grad=False)
@@ -168,9 +178,21 @@ class Custom_Model_QLinear_Gated_Act(nn.Module):
         self.b13 = None if bias is None else nn.Parameter(bias, requires_grad=False)
         self.w2 = _param(hidden, self.inter, dtype)
 
+    def prepack_weights(self):
+        """Prepack an int32 [2I, K/8] DA8W4 gate/up weight (call after deepcopy)."""
+        group_size = self.w13.shape[1] * 8 // self.w13_scale.shape[0]
+        self.w13 = nn.Parameter(
+            torch.ops.zentorch.zentorch_weight_prepack_for_s4_linear(
+                self.w13.data, group_size
+            ),
+            requires_grad=False,
+        )
+        self.prepacked = True
+
     def forward(self, inp):
         gate_up = torch.ops.zentorch.zentorch_dynamic_qlinear(
-            inp, self.w13, self.w13_scale, self.b13
+            inp, self.w13, self.w13_scale, self.b13,
+            is_weight_prepacked=self.prepacked,
         )
         gate, up = gate_up[..., : self.inter], gate_up[..., self.inter :]
         return torch.ops.zentorch.zentorch_linear_unary(F.silu(gate) * up, self.w2)
@@ -264,7 +286,11 @@ class Test_Linear_Gated_Act_Fusion_Model(Linear_Gated_Act_Fusion_Mixin, AddmmTes
                 model = Custom_Model_Linear_Gated_Act(
                     self.data.k, self.data.n, torch.bfloat16, activation
                 )
-                self._check_fusion(model, self.data.x, 1, freeze_opt, cpp_wrapper)
+                # Freezing prepacks the gate/up weight.
+                fused = not (freeze_opt and WEIGHT_CACHE_OFF)
+                self._check_fusion(
+                    model, self.data.x, int(fused), freeze_opt, cpp_wrapper
+                )
                 if freeze_opt:
                     # The fusion runs after the weight prepack pass, so the
                     # gate/up linear is prepacked too, not only the down one.
@@ -279,7 +305,9 @@ class Test_Linear_Gated_Act_Fusion_Model(Linear_Gated_Act_Fusion_Mixin, AddmmTes
     @torch.inference_mode()
     def test_linear_gated_act_prepacked_weight_fusion_model(self, dtype, freeze_opt):
         model = Custom_Model_Linear_Gated_Act(self.data.k, self.data.n, torch.bfloat16)
-        self._check_fusion(model, self.data.x, 1, freeze_opt, prepacked=True)
+        self._check_fusion(
+            model, self.data.x, int(not WEIGHT_CACHE_OFF), freeze_opt, prepacked=True
+        )
 
     @inductor_config.patch(force_disable_caches=True)
     @AddmmTestCase.hypothesis_params_addmm_itr(dtype_list=supported_dtypes_bf16)
@@ -299,7 +327,8 @@ class Test_Linear_Gated_Act_Fusion_Model(Linear_Gated_Act_Fusion_Mixin, AddmmTes
         model = Custom_Model_Torch_Linear_Gated_Act(
             self.data.k, self.data.n, torch.bfloat16
         )
-        self._check_fusion(model, self.data.x, 1, freeze_opt)
+        fused = not (freeze_opt and WEIGHT_CACHE_OFF)
+        self._check_fusion(model, self.data.x, int(fused), freeze_opt)
 
     @inductor_config.patch(force_disable_caches=True)
     @AddmmTestCase.hypothesis_params_addmm_itr(
@@ -399,9 +428,9 @@ class Test_QLinear_Gated_Act_Fusion_Model(
                     x.shape[-1], w13, w13_scale, torch.bfloat16
                 )
                 # With freezing, the DA8W8 gate/up weight is prepacked before
-                # the fusion runs, and a prepacked quantized gate/up stays
-                # unfused (ZenDNN has no fused writer for its tight output).
-                fused = not freeze
+                # the fusion runs; a prepacked one is fused only with the ZenDNN
+                # weight cache on.
+                fused = not (freeze and WEIGHT_CACHE_OFF)
                 self._check_fusion(
                     model, x, int(fused), freeze, cpp_wrapper,
                     atol=QUANT_ATOL, rtol=QUANT_RTOL,
@@ -415,24 +444,83 @@ class Test_QLinear_Gated_Act_Fusion_Model(
     @inductor_config.patch(force_disable_caches=True)
     @GroupMatmulTestCase.hypothesis_params_group_matmul_itr(
         dtype_list=supported_dtypes_bf16, bias_opt_list=[False], **DA8W4_SHAPES,
+        # Four cold compiles per example exceed the default deadline.
+        time_out=60000,
     )
     @torch.inference_mode()
     def test_qlinear_gated_act_da8w4_fusion_model(self, dtype):
+        from zentorch import _linear_gated_act_fusion as fusion
+
         quant = self.data.group_matmul_quant_moe_data
         x = quant["inputs"][0]
+        dq_w13 = quant["dq_w13"][0]
+
+        def model(container):
+            return Custom_Model_QLinear_Gated_Act(
+                x.shape[-1],
+                quant["w13_packed"][0].view(container),
+                quant["w13_scales"][0],
+                torch.bfloat16,
+            )
+
         for freeze in freeze_opt:
-            with self.subTest(freeze_opt=freeze):
+            with self.subTest(weight="plain", freeze_opt=freeze):
                 # int8 [2I, K/2] is the layout the vLLM plugin passes.
-                model = Custom_Model_QLinear_Gated_Act(
-                    x.shape[-1],
-                    quant["w13_packed"][0].view(torch.int8),
-                    quant["w13_scales"][0],
-                    torch.bfloat16,
-                )
+                m = model(torch.int8)
                 self._check_fusion(
-                    model, x, 1, freeze, atol=QUANT_ATOL, rtol=QUANT_RTOL,
-                    reference=model.reference(x, quant["dq_w13"][0], fused=True),
+                    m, x, 1, freeze, atol=QUANT_ATOL, rtol=QUANT_RTOL,
+                    reference=m.reference(x, dq_w13, fused=True),
                 )
+        # The plugin prepacks the int32 [2I, K/8] weight.
+        fused = not WEIGHT_CACHE_OFF
+        with self.subTest(weight="prepacked"):
+            m = model(torch.int32)
+            self._check_fusion(
+                m, x, int(fused), prepacked=True, atol=QUANT_ATOL, rtol=QUANT_RTOL,
+                reference=m.reference(x, dq_w13, fused),
+            )
+        # With the weight cache off a prepacked gate/up stays unfused, with a
+        # warning. ZenDNN reads its cache settings once per process, so the
+        # query is mocked here; test_zendnn_weight_cache_off_detected covers
+        # the settings themselves.
+        with self.subTest(weight="prepacked, cache off"), mock.patch.object(
+            fusion, "_zendnn_weight_cache_off", return_value=True
+        ), mock.patch.object(fusion, "_warn_prepacked_gate_up_unfused") as warn:
+            m = model(torch.int32)
+            self._check_fusion(
+                m, x, 0, prepacked=True, atol=QUANT_ATOL, rtol=QUANT_RTOL,
+                reference=m.reference(x, dq_w13, fused=False),
+            )
+            warn.assert_called()
+
+    def test_zendnn_weight_cache_off_detected(self):
+        """Each way of turning ZenDNN's matmul weight cache off is detected."""
+        cache_vars = (
+            "ZENDNNL_MATMUL_WEIGHT_CACHE",
+            "ZENDNNL_LRU_CACHE_CAPACITY",
+            "ZENDNNL_CACHE_OFF",
+            "ZENDNNL_CONFIG_FILE",
+        )
+        base = {k: v for k, v in os.environ.items() if k not in cache_vars}
+        code = (
+            "import zentorch\n"
+            "from zentorch._linear_gated_act_fusion import _zendnn_weight_cache_off\n"
+            "print(_zendnn_weight_cache_off())\n"
+        )
+        cases = {
+            "default": ({}, "False"),
+            "ZENDNNL_CACHE_OFF=1": ({"ZENDNNL_CACHE_OFF": "1"}, "True"),
+            "ZENDNNL_MATMUL_WEIGHT_CACHE=0": ({"ZENDNNL_MATMUL_WEIGHT_CACHE": "0"}, "True"),
+            "ZENDNNL_LRU_CACHE_CAPACITY=0": ({"ZENDNNL_LRU_CACHE_CAPACITY": "0"}, "True"),
+        }
+        for name, (env, expected) in cases.items():
+            with self.subTest(setting=name):
+                result = subprocess.run(
+                    [sys.executable, "-c", code], env={**base, **env},
+                    capture_output=True, text=True, timeout=300,
+                )
+                self.assertEqual(result.returncode, 0, msg=result.stderr[-2000:])
+                self.assertEqual(result.stdout.strip().splitlines()[-1], expected)
 
     @inductor_config.patch(force_disable_caches=True)
     @GroupMatmulTestCase.hypothesis_params_group_matmul_itr(

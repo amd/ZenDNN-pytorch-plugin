@@ -745,6 +745,13 @@ def meta_zentorch_weight_prepack_for_dynamic_qlinear(
     return weight.new_empty(weight.size())
 
 
+@register_meta("zentorch_weight_prepack_for_s4_linear")
+def meta_zentorch_weight_prepack_for_s4_linear(
+    weight, group_size, zentorch_op_name=None
+):
+    return weight.new_empty(weight.size())
+
+
 @register_meta("zentorch_preprocess_weights")
 def meta_zentorch_preprocess_weights(weight, zentorch_op_name=None):
     return weight.new_empty(weight.size())
@@ -1319,6 +1326,7 @@ make_fallback(torch.ops.zentorch.zentorch_horizontal_embedding_group)
 # `custom_op_wrapper` Python path); they must NOT go through `make_fallback`.
 make_fallback(torch.ops.zentorch.zentorch_weight_prepack_for_linear)
 make_fallback(torch.ops.zentorch.zentorch_weight_prepack_for_dynamic_qlinear)
+make_fallback(torch.ops.zentorch.zentorch_weight_prepack_for_s4_linear)
 make_fallback(torch.ops.zentorch.zentorch_group_matmul.out)
 make_fallback(torch.ops.zentorch.zentorch_woq_repack_weight)
 if hasattr(torch.ops.zentorch, "zentorch_sdpa"):

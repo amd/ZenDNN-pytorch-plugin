@@ -13,7 +13,6 @@ from unittest_utils import (  # noqa: E402
     QLinearTestCase,
     Range,
     has_zentorch,
-    zentorch,
     run_tests,
     qlinear_dtypes,
     input_dim_opt,
@@ -56,7 +55,7 @@ class Test_DynamicQLinear(QLinearTestCase):
         K is truncated to the nearest lower multiple of 4 because the underlying
         AOCL s8s8s32os32 kernel requires K % 4 == 0.
         """
-        if not zentorch._C.is_avx512_supported():
+        if not torch.ops.zentorch.zentorch_is_avx512_supported():
             self.skipTest("AVX512 not supported")
 
         input_2d = self.data.x_for_qlinear["float32"][input_dim]
@@ -115,16 +114,18 @@ class Test_DynamicQLinear(QLinearTestCase):
         self.assertEqual(out, out_prepacked, atol=0, rtol=0)
 
     @torch.inference_mode()
-    def test_dynamic_qlinear_prepack_rejects_da8w4(self):
-        if not zentorch._C.is_avx512_supported():
+    def test_dynamic_qlinear_prepack_rejects_mxfp4(self):
+        if not torch.ops.zentorch.zentorch_is_avx512_supported():
             self.skipTest("AVX512 not supported")
 
         k, n = 64, 32
-        with self.assertRaisesRegex(RuntimeError, "only on the DA8W8"):
+        with self.assertRaisesRegex(
+            RuntimeError, "prepacked E2M1 \\(MXFP4\\) weights are not supported"
+        ):
             torch.ops.zentorch.zentorch_dynamic_qlinear(
                 torch.randn(8, k, dtype=torch.bfloat16),
-                torch.zeros(n, k // 8, dtype=torch.int32),
-                torch.ones(k // 32, n),
+                torch.zeros(n, k // 2, dtype=torch.uint8),
+                torch.ones(k // 32, n).to(torch.float8_e8m0fnu),
                 None,
                 is_weight_prepacked=True,
             )

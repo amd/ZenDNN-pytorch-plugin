@@ -36,6 +36,9 @@ from zentorch.vllm._int8_moe_patch import (  # noqa: E402, F401
 from zentorch.vllm._da8w8_prepack_patch import (  # noqa: E402, F401
     _apply_da8w8_prepack_patch,
 )
+from zentorch.vllm._da8w4_prepack_patch import (  # noqa: E402, F401
+    _apply_da8w4_prepack_patch,
+)
 from zentorch.vllm._gdn_patch import (  # noqa: E402, F401
     _apply_gdn_patch,
 )
@@ -301,6 +304,7 @@ _PATCHES = (
     ("GatedDeltaNet", _apply_gdn_patch),
     ("CPUSamplingWarmup", _apply_sampling_warmup_patch),
     ("Da8w8Prepack", _apply_da8w8_prepack_patch),
+    ("Da8w4Prepack", _apply_da8w4_prepack_patch),
 )
 
 # Names of patches whose apply() returned True in this process (test hook).

@@ -35,8 +35,8 @@ void check_gated_activation(std::string_view activation) {
 
 // Validates the operands and returns whether the weight is DA8W4-packed
 // (only meaningful when weight_scales is given). The dynamic-quant mode is
-// always inferred, since the matmul depends on it, and a prepacked DA8W4
-// weight is always rejected, as in zentorch_dynamic_qlinear. The other checks
+// always inferred, since the matmul depends on it. Prepacked DA8W8 and DA8W4
+// weights are accepted, as in zentorch_dynamic_qlinear. The other checks
 // run only with ZENTORCH_ENABLE_CHECKS=1; the graph fusion only emits calls
 // that satisfy them.
 bool check_linear_gated_act_inputs(
@@ -46,9 +46,6 @@ bool check_linear_gated_act_inputs(
   const bool quantized = weight_scales.has_value() && weight_scales->defined();
   const bool is_da8w4 =
       quantized && check_weight_and_infer_is_da8w4(input, weight);
-  if (quantized) {
-    check_prepacked_weight_is_da8w8(is_weight_prepacked, is_da8w4, kOpName);
-  }
   if (!zentorch_checks_enabled()) {
     return is_da8w4;
   }

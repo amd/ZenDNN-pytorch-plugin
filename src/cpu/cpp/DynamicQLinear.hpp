@@ -116,16 +116,6 @@ set_dynamic_quant_params(zendnnl::lowoha::matmul::matmul_params &params,
   }
 }
 
-// Prepacked weights are supported only for DA8W8 (s8); packed-s4 DA8W4
-// weights are never prepacked. Checked regardless of ZENTORCH_ENABLE_CHECKS.
-inline void check_prepacked_weight_is_da8w8(bool is_weight_prepacked,
-                                            bool is_da8w4,
-                                            std::string_view op_name) {
-  ZENTORCH_CHECK(!is_weight_prepacked || !is_da8w4, op_name,
-                 ": prepacked weights are supported only on the DA8W8 (int8 "
-                 "weight) path, not DA8W4.");
-}
-
 // Dynamic-quant weight scales are read through a raw data_ptr() in the dtype
 // set_dynamic_quant_params passes to ZenDNN. Checked only with
 // ZENTORCH_ENABLE_CHECKS=1. MXFP4 takes its E8M0 block scales and nothing else.

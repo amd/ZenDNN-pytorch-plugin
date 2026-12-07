@@ -13,7 +13,6 @@ sys.path.append(str(Path(__file__).parent.parent))
 from unittest_utils import (  # noqa: E402
     WOQTestCase,
     has_zentorch,
-    zentorch,
     run_tests,
     freeze_opt,
     cpp_wrapper_opt,
@@ -28,8 +27,8 @@ from unittest_utils import (  # noqa: E402
 
 @unittest.skipIf(not has_zentorch, "ZENTORCH is not installed")
 class Custom_Model_DA8W4(nn.Module):
-    """Wraps zentorch_dynamic_qlinear (DA8W4 inferred from the packed int8
-    [N, K/2] weight) so torch.compile places the op into the graph. Under
+    """Wraps zentorch_dynamic_qlinear (DA8W4 inferred from the packed int32
+    [N, K/8] weight) so torch.compile places the op into the graph. Under
     backend='zentorch' + cpp_wrapper this exercises the
     aoti_torch_cpu_zentorch_dynamic_qlinear C-shim + ExternKernelAlloc lowering;
     under backend='inductor' it provides the reference compiled output."""
@@ -43,7 +42,7 @@ class Custom_Model_DA8W4(nn.Module):
         self.register_buffer("bias", bias)
 
     def forward(self, x):
-        # DA8W4 is inferred from the packed int8 [N, K/2] weight (no selector).
+        # DA8W4 is inferred from the packed int32 [N, K/8] weight (no selector).
         return torch.ops.zentorch.zentorch_dynamic_qlinear(
             x,
             self.packed_weight,
@@ -55,7 +54,7 @@ class Custom_Model_DA8W4(nn.Module):
 @unittest.skipIf(not has_zentorch, "ZENTORCH is not installed")
 class Test_DA8W4_DynamicQuantLinear_Model(WOQTestCase):
     """Compiles a DA8W4 zentorch_dynamic_qlinear model (mode inferred from the
-    packed int8 weight) and
+    packed int32 weight) and
     checks that the backend='zentorch' output (including the cpp_wrapper
     AOTI-shim path) matches the backend='inductor' reference. A single
     Hypothesis test sweeps the per-group int4 shapes x bias x freeze x
@@ -71,9 +70,9 @@ class Test_DA8W4_DynamicQuantLinear_Model(WOQTestCase):
     def _quantize_weight_per_group_s4(weight, group_size):
         """Symmetric per-group int4 quantization of a [N, K] weight -> packed s4.
 
-        Returns (packed [N, K/2] int8, scales [G, N] f32). The s4 weight is
-        packed exactly as the vLLM integration does: reuse the WOQ repack
-        (8 int4 / int32) and reinterpret as int8.
+        Returns (packed [N, K/8] int32, scales [G, N] f32). The s4 weight is
+        packed as the vLLM integration does, with the WOQ repack (8 int4 per
+        int32).
         """
         n, k = weight.shape
         g = k // group_size
@@ -81,9 +80,7 @@ class Test_DA8W4_DynamicQuantLinear_Model(WOQTestCase):
         scale = (w.abs().amax(dim=2) / 8.0).clamp(min=1e-8)  # [N, G]
         qw = torch.clamp(torch.round(w / scale.unsqueeze(2)), -8, 7)
         w_s4 = qw.reshape(n, k).to(torch.int8)
-        packed = torch.ops.zentorch.zentorch_woq_repack_weight(w_s4).view(
-            torch.int8
-        )  # [N, K/2]
+        packed = torch.ops.zentorch.zentorch_woq_repack_weight(w_s4)  # [N, K/8]
         return packed, scale.t().contiguous()  # scales: [G, N]
 
     @WOQTestCase.hypothesis_params_woq_itr(
@@ -102,7 +99,7 @@ class Test_DA8W4_DynamicQuantLinear_Model(WOQTestCase):
     )
     @torch.inference_mode()
     def test_da8w4_model(self, freeze_opt, cpp_wrapper):
-        if not zentorch._C.is_avx512_supported():
+        if not torch.ops.zentorch.zentorch_is_avx512_supported():
             self.skipTest("AVX512 not supported")
 
         weight = self.data.woq_weight  # [N, K] bf16
