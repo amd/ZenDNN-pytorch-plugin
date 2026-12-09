@@ -1,0 +1,53 @@
+# ******************************************************************************
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
+# All rights reserved.
+# ******************************************************************************
+name: zentorch CI image daily trigger
+
+# GitHub only runs schedule triggers from the default branch, so this small file
+# lives on main. It does no build work: once a day it pushes an empty commit to
+# the internal zentorch-ci branch. That push starts zentorch_ci_image.yml on
+# zentorch-ci, which finds new torch releases and the latest plugin patch, and
+# builds only images that are not in Harbor yet.
+#
+# The push uses ZIAIE_PAT, because a push made with GITHUB_TOKEN does not start
+# other workflows.
+#
+# 21:17 UTC is 02:47 IST. Scheduled runs at the top of the hour are often delayed.
+
+on:
+  schedule:
+    - cron: '17 21 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zentorch-ci-daily-trigger
+  cancel-in-progress: false
+
+jobs:
+  trigger:
+    name: Start zentorch-ci image check
+    # Forks have no ZIAIE_PAT, so skip them as zentorch_ci_image.yml does.
+    if: github.repository == 'AMD-Zenai/ZenDNN_PyTorch_Plugin'
+    runs-on: [amd-zenai-arc-nano-af]
+    timeout-minutes: 10
+    steps:
+      - name: Checkout zentorch-ci
+        uses: actions/checkout@v6
+        with:
+          ref: zentorch-ci
+          fetch-depth: 1
+          token: ${{ secrets.ZIAIE_PAT }}
+          persist-credentials: true
+
+      - name: Push an empty commit to zentorch-ci
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # No Jira key: this runs daily and would show up on the Jira issue each time.
+          git commit --allow-empty -m "ci: daily zentorch image check (run ${GITHUB_RUN_ID})"
+          git push origin HEAD:zentorch-ci
