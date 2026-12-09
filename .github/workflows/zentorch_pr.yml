@@ -971,6 +971,9 @@ jobs:
           echo "Plugin SHA after local rebase (log only, not fetched by child jobs): ${sha}"
 
       - name: Run CI script
+        env:
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
         run: |
           export PYTHON_VERSION=${{ env.PYTHON_VERSION }}
           export BUILD_PYTHON_VERSIONS=${{ env.PYTHON_VERSION }}
@@ -1103,6 +1106,9 @@ jobs:
 
       - name: Run ${{ matrix.label }}
         shell: bash
+        env:
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
         run: |
           set -euo pipefail
           wheel="$(find "$GITHUB_WORKSPACE/dist" -name 'zentorch*.whl' -type f -print -quit)"
@@ -1237,6 +1243,9 @@ jobs:
 
       - name: Run vLLM phase
         shell: bash
+        env:
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
         run: |
           set -euo pipefail
           export BUILD_PYTHON_VERSIONS="$PYTHON_VERSION"
