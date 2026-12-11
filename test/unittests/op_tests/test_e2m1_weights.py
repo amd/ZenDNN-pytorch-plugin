@@ -285,7 +285,10 @@ class Test_GroupMatmulE2M1(GroupMatmulTestCase):
         for act in GATED_ACTS:
             with self.subTest(act=act):
                 warm = self._check_fused_moe(
-                    E, torch.tensor([[3, 5]] * 4), act=act, with_bias=True
+                    E,
+                    torch.tensor([[3, 5] for _ in range(4)]),
+                    act=act,
+                    with_bias=True,
                 )
                 self._check_fused_moe(
                     E,
@@ -326,8 +329,13 @@ class Test_GroupMatmulE2M1(GroupMatmulTestCase):
         w13 = [e2m1_weight(self.gen, 2 * inter, H) for _ in range(E)]
         w2 = [e2m1_weight(self.gen, H, inter) for _ in range(E)]
         routings = [
-            torch.tensor([[3, 5]] * tokens),
-            torch.tensor([[0, 2], [1, 4], [3, 5], [0, 5]] * (tokens // 4)),
+            torch.tensor([[3, 5] for _ in range(tokens)]),
+            torch.tensor(
+                [
+                    [[0, 2], [1, 4], [3, 5], [0, 5]][i % 4]
+                    for i in range(tokens // 4 * 4)
+                ]
+            ),
             torch.stack(
                 [torch.randperm(E, generator=self.gen)[:topk] for _ in range(tokens)]
             ),

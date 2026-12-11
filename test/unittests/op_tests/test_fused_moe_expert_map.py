@@ -224,7 +224,7 @@ class Test_FusedMoe_ExpertMap(GroupMatmulTestCase):
         w13_r, w2_r = self._local(0)
         bad = _rank_map(0)
         bad[0] = E_LOCAL
-        topk_id = torch.tensor([[0, 1]] * T, dtype=torch.int32)
+        topk_id = torch.tensor([[0, 1] for _ in range(T)], dtype=torch.int32)
         with self.assertRaisesRegex(RuntimeError, "failed with status"):
             _fused_moe(self.x, w13_r, w2_r, self.topk_w, topk_id, bad)
 

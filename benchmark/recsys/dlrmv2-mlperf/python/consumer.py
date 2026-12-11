@@ -192,7 +192,7 @@ class Consumer(mp.Process):
 
                 except Exception as ex:  # pylint: disable=broad-except
                     print("instance ", instance_name, " failed ", ex)
-                    presults = [[]] * len(qitem.query_id)
+                    presults = [[] for _ in range(len(qitem.query_id))]
                 finally:
                     response_array_refs = []
                     query_list = qitem.query_id
