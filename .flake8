@@ -3,4 +3,6 @@ enable-extensions = G
 exclude = .git,build,dist,third_party
 max-line-length = 120
 select = B,C,E,F,G,P,SIM1,SIM911,T4,W,B9,TOR0,TOR1,TOR2,TOR9
-ignore = E203,E501,W503,B903,SIM111,SIM113,SIM114,TOR901
+# B916 (mutable module-level constants) is ignored until those constants are migrated.
+# Remove B916 from this list once they are (ZENAI-5900).
+ignore = E203,E501,W503,B903,SIM111,SIM113,SIM114,TOR901,B916
