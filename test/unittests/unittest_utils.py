@@ -2748,8 +2748,8 @@ class WOQTestCase(Zentorch_TestCase):
 
         # Draw group_size
         group_size = draw(st.sampled_from(group_size_opt_list))
-        if group_size is not None:
-            hypStr += f"group_size_opt_list=[{group_size}], "
+        # Also for None (per channel), or the replay falls back to the default.
+        hypStr += f"group_size_opt_list=[{group_size}], "
 
         # Draw input rank. Extra leading dims (p, q) are sampled independently
         # from ``batch`` — same convention as ``tensor_qlinear_strategy``

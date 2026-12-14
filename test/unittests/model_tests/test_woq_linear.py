@@ -3,6 +3,11 @@
 # All rights reserved.
 # ******************************************************************************
 
+"""zentorch_woq_linear called directly in a torch.compile(backend="zentorch")
+model, as vLLM's ZentorchWNA16LinearKernel does for GPTQ W4A16 layers on CPU.
+Covers the WOQ-linear fusion passes, their .out lowerings and the AOTI shims.
+"""
+
 import unittest
 import torch
 from torch.testing import FileCheck
@@ -28,154 +33,152 @@ from unittest_utils import (  # noqa: 402
 )
 
 
-def symmetric_quantize_weight_per_channel(weight, qmin=-8, qmax=7):
-    """
-    Quantize weight to int4 format with per-channel symmetric quantization.
-    Returns quantized_weight (int8), scale (float32), zero_point (int8).
-    Weight shape: (out_features, in_features).
-    """
-    weight_absmax = weight.abs().max(dim=1, keepdim=True)[0]
-    scale = weight_absmax / max(abs(qmin), abs(qmax))
-    scale = torch.clamp(scale, min=1e-8).to(torch.float32)
-    zero_point = torch.zeros_like(scale).to(torch.int8)
-    quantized_weight = torch.clamp(torch.round(weight / scale), qmin, qmax).to(
-        torch.int8
-    )
-    return quantized_weight, scale, zero_point
-
-
-def symmetric_quantize_weight_per_group(weight, group_size, qmin=-8, qmax=7):
-    """
-    Quantize weight to int4 format with per-group symmetric quantization.
-    Returns quantized_weight (int8), scale (float32), zero_point (int8).
-    Weight shape: (out_features, in_features).
-    The weight is reshaped to (out_features, n_groups, group_size) for group-wise
-    quantization, and the returned tensors are 3D.
-    """
-    out_features, in_features = weight.shape
-    assert in_features % group_size == 0, "in_features must be divisible by group_size"
-    n_groups = in_features // group_size
-
-    # Reshape to (out_features, n_groups, group_size)
-    weight_grouped = weight.view(out_features, n_groups, group_size)
-    weight_absmax = weight_grouped.abs().max(dim=2, keepdim=True)[0]
-    scale = weight_absmax / max(abs(qmin), abs(qmax))
-    scale = torch.clamp(scale, min=1e-8).to(torch.float32)
-    zero_point = torch.zeros(out_features, n_groups, 1, dtype=torch.int8)
-    quantized_weight = torch.clamp(torch.round(weight_grouped / scale), qmin, qmax).to(
-        torch.int8
-    )
-
-    return quantized_weight, scale, zero_point
-
-
-def dequant_and_permute(weight_int8, zero_points_int8, scale_bf16, view_shape=None):
-    """
-    Dequantize weights to bf16, optionally reshape, and permute.
-
-    Per-channel path (view_shape=None):
-        (weight.to(bf16) - zp.to(bf16)) * scale -> permute(1, 0)
-    Per-group path (view_shape provided):
-        (weight.to(bf16) - zp.to(bf16)) * scale -> view(out, in) -> permute(1, 0)
-    """
-    w_bf16 = weight_int8.to(torch.bfloat16)
-    zp_bf16 = zero_points_int8.to(torch.bfloat16)
-    dq = (w_bf16 - zp_bf16) * scale_bf16
-    if view_shape is not None:
-        dq = dq.view(view_shape)
-    return dq.permute(1, 0)
+def _quantize_weight(weight, group_size=None, qmin=-8, qmax=7):
+    """Symmetric int4 quantization, per group of ``group_size`` input features
+    (per channel when None). Returns the int8 weight [N, K], the float32 scale
+    [N, G] and the dequantized weight [N, K]."""
+    n, k = weight.shape
+    gs = k if group_size is None else group_size
+    w = weight.float().reshape(n, k // gs, gs)
+    scale = (w.abs().amax(dim=2) / max(abs(qmin), abs(qmax))).clamp(min=1e-8)
+    q = torch.clamp(torch.round(w / scale.unsqueeze(2)), qmin, qmax)
+    dq = (q * scale.unsqueeze(2)).reshape(n, k)
+    return q.reshape(n, k).to(torch.int8), scale.to(torch.float32), dq
 
 
 @unittest.skipIf(not has_zentorch, "ZENTORCH is not installed")
-class WOQ_Linear_Model(nn.Module):
-    """WOQ model supporting per-channel and per-group quantization,
-    Args:
-        out_features: Number of output features.
-        in_features:  Number of input features.
-        group_size:   If *None*, use per-channel quantization (2-D weights).
-                      Otherwise, use per-group quantization with the given
-                      group size (3-D weights reshaped via *view*).
-        bias:         Whether to include an additive bias (addmm vs mm).
+class WOQ_Linear_Direct_Model(nn.Module):
+    """Calls torch.ops.zentorch.zentorch_woq_linear directly, the same way
+    vLLM's ZentorchWNA16LinearKernel.apply_weights() does for GPTQ W4A16.
+
+    ``dq_weight`` gives a pure-PyTorch reference via ``reference()``.
     """
 
-    def __init__(self, out_features, in_features, group_size=None, bias=False):
+    def __init__(self, weight, bias=None, group_size=None):
         super().__init__()
-        original = torch.randn(out_features, in_features, dtype=torch.bfloat16)
-        if group_size is not None:
-            w_int8, scale_fp32, zp_int8 = symmetric_quantize_weight_per_group(
-                original, group_size
-            )
-            self.view_shape = (out_features, in_features)
-        else:
-            w_int8, scale_fp32, zp_int8 = symmetric_quantize_weight_per_channel(
-                original
-            )
-            self.view_shape = None
-
-        self.register_buffer("weight", w_int8)
-        self.register_buffer("zero_points", zp_int8)
-        self.register_buffer("scale", scale_fp32.to(torch.bfloat16))
-        self.register_buffer(
-            "bias",
-            torch.randn(out_features, dtype=torch.bfloat16) if bias else None,
-        )
+        # The seeded self.data tensors, so a dumped failure replays the same weight.
+        q_weight, scale, dq_weight = _quantize_weight(weight, group_size)
+        packed = torch.ops.zentorch.zentorch_woq_repack_weight(q_weight)
+        # Non-contiguous transposed view, not .contiguous(): the packed
+        # int32 layout is stride-sensitive, and a contiguous copy silently
+        # reorders the packed nibbles (matches op_tests/test_woq_linear.py).
+        self.register_buffer("packed_weight", packed.transpose(0, 1))
+        # [N, G] -> [G, N], the layout the op takes.
+        self.register_buffer("scale", scale.transpose(0, 1).contiguous())
+        self.register_buffer("bias", bias)
+        self.dq_weight = dq_weight.to(weight.dtype)
 
     def forward(self, x):
-        w_dequant = dequant_and_permute(
-            self.weight, self.zero_points, self.scale, self.view_shape
+        return torch.ops.zentorch.zentorch_woq_linear(
+            x, self.packed_weight, self.scale, None, self.bias
         )
-        if self.bias is not None:
-            return torch.addmm(self.bias, x, w_dequant)
-        return torch.mm(x, w_dequant)
+
+    def reference(self, x):
+        return torch.nn.functional.linear(x, self.dq_weight, self.bias)
 
 
 @unittest.skipIf(not has_zentorch, "ZENTORCH is not installed")
-class Test_WOQ_Linear(WOQTestCase):
-    """Test that WOQ linear graph patterns (per-channel and per-group,
-    mm and addmm) are matched and replaced by zentorch_woq_linear."""
+class WOQ_Linear_Gelu_Erf_Model(nn.Module):
+    """Direct WOQ linear + GELU(erf) -- should fuse into
+    zentorch_woq_linear_gelu_erf."""
 
-    def _assert_woq_pattern_replaced(
+    def __init__(self, weight, bias=None, group_size=None):
+        super().__init__()
+        self.woq = WOQ_Linear_Direct_Model(weight, bias, group_size)
+
+    def forward(self, x):
+        return torch.nn.functional.gelu(self.woq(x), approximate="none")
+
+    def reference(self, x):
+        return torch.nn.functional.gelu(self.woq.reference(x), approximate="none")
+
+
+@unittest.skipIf(not has_zentorch, "ZENTORCH is not installed")
+class WOQ_Linear_Add_Add_Model(nn.Module):
+    """Direct WOQ linear + add + add -- should fuse into
+    zentorch_woq_linear_add_add."""
+
+    def __init__(self, weight, bias=None, group_size=None):
+        super().__init__()
+        self.woq = WOQ_Linear_Direct_Model(weight, bias, group_size)
+
+    def forward(self, x, add_input, add_input_2):
+        return self.woq(x) + add_input + add_input_2
+
+    def reference(self, x, add_input, add_input_2):
+        return self.woq.reference(x) + add_input + add_input_2
+
+
+@unittest.skipIf(not has_zentorch, "ZENTORCH is not installed")
+class WOQ_Linear_Mul_Add_Model(nn.Module):
+    """Direct WOQ linear + mul + add -- should fuse into
+    zentorch_woq_linear_mul_add."""
+
+    def __init__(self, weight, bias=None, group_size=None):
+        super().__init__()
+        self.woq = WOQ_Linear_Direct_Model(weight, bias, group_size)
+
+    def forward(self, x, mul_input, add_input):
+        return self.woq(x) * mul_input + add_input
+
+    def reference(self, x, mul_input, add_input):
+        return self.woq.reference(x) * mul_input + add_input
+
+
+@unittest.skipIf(not has_zentorch, "ZENTORCH is not installed")
+class Test_WOQ_Linear_Direct_Call(WOQTestCase):
+    """zentorch_woq_linear called directly inside a compiled model -- the
+    real (vLLM) entry point -- rather than through pattern matching on a
+    decomposed dequant graph."""
+
+    def _assert_woq(
         self,
         model,
-        x,
-        pattern_description,
+        args,
+        counter_key,
+        description,
         freeze_opt=False,
         cpp_wrapper=False,
+        check_fusion_counter=True,
+        check_out_variant=False,
         rtol=1e-2,
         atol=1e-2,
-        check_out_variant=False,
     ):
-        eager_out = model(x)
+        ref_out = model.reference(*args)
+        # An eager call first, then the compiled call on the same weight.
+        self.assertTrue(
+            torch.allclose(model(*args), ref_out, rtol=rtol, atol=atol),
+            f"Eager {description} output should match the reference.",
+        )
         reset_dynamo()
         compiled = torch.compile(model, backend="zentorch")
         counters.clear()
-        self.assertEqual(counters["zentorch"]["zentorch_woq_linear"], 0)
+        if check_fusion_counter:
+            self.assertEqual(counters["zentorch"].get(counter_key, 0), 0)
         if check_out_variant:
-            self.assertEqual(counters["zentorch"]["zentorch_woq_linear_out"], 0)
+            self.assertEqual(counters["zentorch"].get(f"{counter_key}_out", 0), 0)
         compiled_out, cpp_code = test_with_freeze_opt_and_cpp_wrapper(
-            compiled, x, freeze_opt, cpp_wrapper
+            compiled, args, freeze_opt, cpp_wrapper
         )
-        self.assertEqual(
-            counters["zentorch"]["zentorch_woq_linear"],
-            1,
-            f"{pattern_description} should be replaced by exactly one "
-            "zentorch_woq_linear",
-        )
-        # Assert the op took the `.out` lowering path (cache-sensitive; only
-        # checked by callers that disable caches).
+        if check_fusion_counter:
+            self.assertEqual(
+                counters["zentorch"][counter_key],
+                1,
+                f"{description} should be replaced by exactly one {counter_key}",
+            )
         if check_out_variant:
             self.assertEqual(
-                counters["zentorch"]["zentorch_woq_linear_out"],
+                counters["zentorch"][f"{counter_key}_out"],
                 1,
-                f"{pattern_description} should lower to the woq_linear out variant",
+                f"{description} should lower to the {counter_key} out variant",
             )
         self.assertTrue(
-            torch.allclose(compiled_out, eager_out, rtol=1e-2, atol=1e-2),
-            f"Compiled {pattern_description} output should match eager.",
+            torch.allclose(compiled_out, ref_out, rtol=rtol, atol=atol),
+            f"Compiled {description} output should match the reference.",
         )
-        # Pillar 2 (codegen): op lowers to its AOTI out C-shim (see docstring).
+        # Pillar 2 (codegen): op lowers to its AOTI out C-shim.
         if cpp_wrapper:
-            FileCheck().check("aoti_torch_cpu_zentorch_woq_linear_out").run(cpp_code)
+            FileCheck().check(f"aoti_torch_cpu_{counter_key}_out").run(cpp_code)
 
     # Caches off: the `.out` lowering counter is skipped on an FxGraphCache hit.
     @inductor_config.patch(force_disable_caches=True)
@@ -184,24 +187,60 @@ class Test_WOQ_Linear(WOQTestCase):
         batch_opt_list=batch_opt,
         in_features_opt_list=in_features_opt,
         out_features_opt_list=out_features_opt,
-        bias_opt_list=[False],
+        bias_opt_list=[False, True],
         freeze_list=freeze_opt,
         cpp_wrapper_opt_list=cpp_wrapper_opt,
-        # cold cpp_wrapper compile exceeds the default deadline; see
-        # test_with_freeze_opt_and_cpp_wrapper in zentorch_test_utils.
+        group_size_opt_list=[None, 16, 32],
         time_out=60000,
     )
     @torch.inference_mode()
-    def test_woq_linear_per_channel_mm_no_bias(self, freeze_opt, cpp_wrapper):
-        model = WOQ_Linear_Model(
-            self.data.out_features, self.data.in_features, group_size=None, bias=self.data.with_bias
+    def test_woq_linear_direct_call(self, freeze_opt, cpp_wrapper):
+        # No fusion: the base op is called directly, so only the .out
+        # lowering counter applies.
+        model = WOQ_Linear_Direct_Model(
+            self.data.woq_weight, self.data.woq_bias, self.data.group_size
         ).eval()
-        x = self.data.woq_input
-        self._assert_woq_pattern_replaced(
-            model, x, "WOQ per-channel mm",
-            freeze_opt=freeze_opt, cpp_wrapper=cpp_wrapper, check_out_variant=True
+        self._assert_woq(
+            model,
+            (self.data.woq_input,),
+            "zentorch_woq_linear",
+            "direct zentorch_woq_linear call",
+            freeze_opt=freeze_opt,
+            cpp_wrapper=cpp_wrapper,
+            check_fusion_counter=False,
+            check_out_variant=True,
         )
 
+    @inductor_config.patch(force_disable_caches=True)
+    @WOQTestCase.hypothesis_params_woq_itr(
+        dtype_opt_list=woq_dtypes,
+        batch_opt_list=batch_opt,
+        in_features_opt_list=in_features_opt,
+        out_features_opt_list=out_features_opt,
+        bias_opt_list=[False, True],
+        freeze_list=freeze_opt,
+        cpp_wrapper_opt_list=cpp_wrapper_opt,
+        group_size_opt_list=[None, 16, 32],
+        time_out=60000,
+    )
+    @torch.inference_mode()
+    def test_woq_linear_gelu_erf_fusion(self, freeze_opt, cpp_wrapper):
+        model = WOQ_Linear_Gelu_Erf_Model(
+            self.data.woq_weight, self.data.woq_bias, self.data.group_size
+        ).eval()
+        self._assert_woq(
+            model,
+            (self.data.woq_input,),
+            "zentorch_woq_linear_gelu_erf",
+            "WOQ linear + GELU(erf)",
+            freeze_opt=freeze_opt,
+            cpp_wrapper=cpp_wrapper,
+            check_out_variant=True,
+        )
+
+    # bias=False falls back to plain zentorch_woq_linear and skips the
+    # fusion under test (matches the pre-existing binary-binary test's pin).
+    @inductor_config.patch(force_disable_caches=True)
     @WOQTestCase.hypothesis_params_woq_itr(
         dtype_opt_list=woq_dtypes,
         batch_opt_list=batch_opt,
@@ -210,71 +249,57 @@ class Test_WOQ_Linear(WOQTestCase):
         bias_opt_list=[True],
         freeze_list=freeze_opt,
         cpp_wrapper_opt_list=cpp_wrapper_opt,
-        time_out=20000
-    )
-    @torch.inference_mode()
-    def test_woq_linear_per_channel_addmm_with_bias(self, freeze_opt, cpp_wrapper):
-        model = WOQ_Linear_Model(
-            self.data.out_features, self.data.in_features, group_size=None, bias=self.data.with_bias
-        ).eval()
-        x = self.data.woq_input
-        self._assert_woq_pattern_replaced(
-            model, x, "WOQ per-channel addmm",
-            freeze_opt=freeze_opt, cpp_wrapper=cpp_wrapper
-        )
-
-    @WOQTestCase.hypothesis_params_woq_itr(
-        dtype_opt_list=woq_dtypes,
-        batch_opt_list=batch_opt,
-        in_features_opt_list=in_features_opt,
-        out_features_opt_list=out_features_opt,
-        bias_opt_list=[False],
-        group_size_opt_list=[16, 32],
-        freeze_list=freeze_opt,
-        cpp_wrapper_opt_list=cpp_wrapper_opt,
-        # cold cpp_wrapper compile exceeds the default deadline; see
-        # test_with_freeze_opt_and_cpp_wrapper in zentorch_test_utils.
+        group_size_opt_list=[None, 16, 32],
         time_out=60000,
     )
     @torch.inference_mode()
-    @unittest.skip(
-        "Per-group WOQ compiled vs eager numerical match pending backend verification"
-    )
-    def test_woq_linear_per_group_mm_no_bias(self, freeze_opt, cpp_wrapper):
-        model = WOQ_Linear_Model(
-            self.data.out_features, self.data.in_features, group_size=self.data.group_size, bias=self.data.with_bias
+    def test_woq_linear_add_add_fusion(self, freeze_opt, cpp_wrapper):
+        model = WOQ_Linear_Add_Add_Model(
+            self.data.woq_weight, self.data.woq_bias, self.data.group_size
         ).eval()
-        x = self.data.woq_input
-        self._assert_woq_pattern_replaced(
-            model, x, "WOQ per-group mm",
-            freeze_opt=freeze_opt, cpp_wrapper=cpp_wrapper
+        self._assert_woq(
+            model,
+            (self.data.woq_input, self.data.woq_add_input, self.data.woq_add_input_2),
+            "zentorch_woq_linear_add_add",
+            "WOQ linear + add + add",
+            freeze_opt=freeze_opt,
+            cpp_wrapper=cpp_wrapper,
+            check_out_variant=True,
+            # Looser than the 1e-2 default: two chained post-ops compound
+            # bf16 rounding (cf. op_tests/test_woq_linear.py's _fused_rtol).
+            rtol=3e-2,
+            atol=3e-2,
         )
 
+    # Pinned bias_opt_list to [True] -- see test_woq_linear_add_add_fusion.
+    @inductor_config.patch(force_disable_caches=True)
     @WOQTestCase.hypothesis_params_woq_itr(
         dtype_opt_list=woq_dtypes,
         batch_opt_list=batch_opt,
         in_features_opt_list=in_features_opt,
         out_features_opt_list=out_features_opt,
         bias_opt_list=[True],
-        group_size_opt_list=[16, 32],
         freeze_list=freeze_opt,
         cpp_wrapper_opt_list=cpp_wrapper_opt,
-        # cold cpp_wrapper compile exceeds the default deadline; see
-        # test_with_freeze_opt_and_cpp_wrapper in zentorch_test_utils.
+        group_size_opt_list=[None, 16, 32],
         time_out=60000,
     )
     @torch.inference_mode()
-    @unittest.skip(
-        "Per-group WOQ compiled vs eager numerical match pending backend verification"
-    )
-    def test_woq_linear_per_group_addmm_with_bias(self, freeze_opt, cpp_wrapper):
-        model = WOQ_Linear_Model(
-            self.data.out_features, self.data.in_features, group_size=self.data.group_size, bias=self.data.with_bias
+    def test_woq_linear_mul_add_fusion(self, freeze_opt, cpp_wrapper):
+        model = WOQ_Linear_Mul_Add_Model(
+            self.data.woq_weight, self.data.woq_bias, self.data.group_size
         ).eval()
-        x = self.data.woq_input
-        self._assert_woq_pattern_replaced(
-            model, x, "WOQ per-group addmm",
-            freeze_opt=freeze_opt, cpp_wrapper=cpp_wrapper
+        self._assert_woq(
+            model,
+            (self.data.woq_input, self.data.woq_mul_input, self.data.woq_add_input),
+            "zentorch_woq_linear_mul_add",
+            "WOQ linear + mul + add",
+            freeze_opt=freeze_opt,
+            cpp_wrapper=cpp_wrapper,
+            check_out_variant=True,
+            # Looser tolerance -- see test_woq_linear_add_add_fusion.
+            rtol=3e-2,
+            atol=3e-2,
         )
 
 
