@@ -58,7 +58,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'repository_dispatch' || (github.event_name == 'pull_request' && github.event.action != 'unlabeled') }}
 
 env:
-  ZENTORCH_VERSION: '2.15.0.1'
+  ZENTORCH_VERSION: '2.15.0.2'
 
 jobs:
   ready-required:
