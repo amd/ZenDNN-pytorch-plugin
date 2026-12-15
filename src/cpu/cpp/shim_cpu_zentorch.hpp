@@ -300,6 +300,13 @@ AOTI_TORCH_EXPORT AOTITorchError aoti_torch_cpu_zentorch_linear_gated_act_out(
     AtenTensorHandle *weight_scales, const char *activation,
     bool is_weight_prepacked, const char *zentorch_op_name);
 
+AOTI_TORCH_EXPORT AOTITorchError
+aoti_torch_cpu_zentorch_linear_gated_act_out_v2(
+    AtenTensorHandle out, AtenTensorHandle input, AtenTensorHandle weight,
+    AtenTensorHandle *weight_scales, AtenTensorHandle *input_scales,
+    const char *activation, bool is_weight_prepacked,
+    const char *zentorch_op_name);
+
 // ============================================================================
 // RMS norm. `zentorch_rms_norm` returns a normalized output tensor.
 // `zentorch_add_rms_norm_` is void-returning and mutates two args in place:
@@ -332,6 +339,19 @@ AOTI_TORCH_EXPORT AOTITorchError aoti_torch_cpu_zentorch_norm_add_norm_(
     AtenTensorHandle input, AtenTensorHandle weight,
     AtenTensorHandle weight_residual, AtenTensorHandle residual, double epsilon,
     const char *zentorch_op_name);
+
+// `zentorch_rms_norm.out` and `zentorch_add_rms_norm.out`: void-returning,
+// mutate `out` (Tensor(a!)) and, with an int8 `output_dtype`, `scales`; the
+// add form also mutates `residual`. Args follow the schema.
+AOTI_TORCH_EXPORT AOTITorchError aoti_torch_cpu_zentorch_rms_norm_out(
+    AtenTensorHandle input, AtenTensorHandle weight, double epsilon,
+    const int32_t *output_dtype, const char *zentorch_op_name,
+    AtenTensorHandle out, AtenTensorHandle *scales);
+
+AOTI_TORCH_EXPORT AOTITorchError aoti_torch_cpu_zentorch_add_rms_norm_out(
+    AtenTensorHandle input, AtenTensorHandle weight, AtenTensorHandle residual,
+    double epsilon, const int32_t *output_dtype, const char *zentorch_op_name,
+    AtenTensorHandle out, AtenTensorHandle *scales);
 
 // ============================================================================
 // Embedding lookup (`zentorch_embedding`). Returns a Tensor; carries `int`,

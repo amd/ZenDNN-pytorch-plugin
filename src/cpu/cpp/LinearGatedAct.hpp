@@ -16,6 +16,7 @@ namespace zentorch {
 torch::stable::Tensor zentorch_linear_gated_act(
     const torch::stable::Tensor &input, const torch::stable::Tensor &weight,
     const std::optional<torch::stable::Tensor> &weight_scales,
+    const std::optional<torch::stable::Tensor> &input_scales,
     std::string_view activation, bool is_weight_prepacked,
     std::string zentorch_op_name);
 
@@ -24,6 +25,7 @@ torch::stable::Tensor zentorch_linear_gated_act(
 void zentorch_linear_gated_act_out(
     const torch::stable::Tensor &input, const torch::stable::Tensor &weight,
     const std::optional<torch::stable::Tensor> &weight_scales,
+    const std::optional<torch::stable::Tensor> &input_scales,
     std::string_view activation, bool is_weight_prepacked,
     std::string zentorch_op_name, torch::stable::Tensor &out);
 

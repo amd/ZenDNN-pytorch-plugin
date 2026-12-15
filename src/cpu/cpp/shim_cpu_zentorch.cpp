@@ -836,11 +836,25 @@ AOTITorchError aoti_torch_cpu_zentorch_linear_gated_act_out(
     AtenTensorHandle out, AtenTensorHandle input, AtenTensorHandle weight,
     AtenTensorHandle *weight_scales, const char *activation,
     bool is_weight_prepacked, const char *zentorch_op_name) {
+  // v1 keeps its signature so existing AOTI artifacts still link; it is v2
+  // with no input_scales.
+  return aoti_torch_cpu_zentorch_linear_gated_act_out_v2(
+      out, input, weight, weight_scales, /*input_scales=*/nullptr, activation,
+      is_weight_prepacked, zentorch_op_name);
+}
+
+// v2 adds the optional `input_scales` (an input already quantized to int8).
+AOTITorchError aoti_torch_cpu_zentorch_linear_gated_act_out_v2(
+    AtenTensorHandle out, AtenTensorHandle input, AtenTensorHandle weight,
+    AtenTensorHandle *weight_scales, AtenTensorHandle *input_scales,
+    const char *activation, bool is_weight_prepacked,
+    const char *zentorch_op_name) {
   ZENTORCH_AOTI_SHIM({
     auto out_stable = stable_from_handle(out);
     zentorch::zentorch_linear_gated_act_out(
         stable_from_handle(input), stable_from_handle(weight),
-        stable_optional_from_handle(weight_scales), activation,
+        stable_optional_from_handle(weight_scales),
+        stable_optional_from_handle(input_scales), activation,
         is_weight_prepacked, zentorch_op_name, out_stable);
   });
 }
@@ -934,6 +948,33 @@ AOTITorchError aoti_torch_cpu_zentorch_norm_add_norm_(
                                       stable_from_handle(weight_residual),
                                       residual_stable, epsilon,
                                       zentorch_op_name);
+  });
+}
+
+AOTITorchError aoti_torch_cpu_zentorch_rms_norm_out(
+    AtenTensorHandle input, AtenTensorHandle weight, double epsilon,
+    const int32_t *output_dtype, const char *zentorch_op_name,
+    AtenTensorHandle out, AtenTensorHandle *scales) {
+  ZENTORCH_AOTI_SHIM({
+    auto out_stable = stable_from_handle(out);
+    zentorch::zentorch_rms_norm_out(
+        stable_from_handle(input), stable_from_handle(weight), epsilon,
+        pointer_to_optional<c10::ScalarType>(output_dtype), zentorch_op_name,
+        out_stable, stable_optional_from_handle(scales));
+  });
+}
+
+AOTITorchError aoti_torch_cpu_zentorch_add_rms_norm_out(
+    AtenTensorHandle input, AtenTensorHandle weight, AtenTensorHandle residual,
+    double epsilon, const int32_t *output_dtype, const char *zentorch_op_name,
+    AtenTensorHandle out, AtenTensorHandle *scales) {
+  ZENTORCH_AOTI_SHIM({
+    auto residual_stable = stable_from_handle(residual);
+    auto out_stable = stable_from_handle(out);
+    zentorch::zentorch_add_rms_norm_out(
+        stable_from_handle(input), stable_from_handle(weight), residual_stable,
+        epsilon, pointer_to_optional<c10::ScalarType>(output_dtype),
+        zentorch_op_name, out_stable, stable_optional_from_handle(scales));
   });
 }
 

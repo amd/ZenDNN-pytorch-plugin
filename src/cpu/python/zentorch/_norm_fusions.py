@@ -31,14 +31,16 @@ buffer's worth of memory traffic. So when the input has no other reader, the
 fused op uses its in-place overload, and Inductor's reinplace pass does the
 overwrite.
 
-The provider only puts ``zentorch_rms_norm`` in the graph so the sandwiches can
-be matched. Every ``zentorch_rms_norm`` the provider emitted that is not part
-of a sandwich goes back to vLLM's native impl, so Inductor generates that norm
-as it would without zentorch. Eager calls never take the provider.
+The provider puts ``zentorch_rms_norm`` in the graph so the sandwiches, and
+then the int8 handoff to DA8W8 linears (``_rms_norm_int8_pass``), can match
+it. ``zentorch_rms_norm_restore`` runs after both and sends every
+``zentorch_rms_norm`` the provider emitted that neither took back to vLLM's
+native impl, so Inductor generates that norm as it would without zentorch.
+Eager calls never take the provider.
 
 ``ZENTORCH_NORM_FUSION=0`` turns all of this off: the zentorch ``rms_norm``
-provider is not registered and this pass does nothing, so the norms run as
-vLLM's native ones.
+provider is not registered, and neither this pass nor the int8 handoff runs,
+so the norms run as vLLM's native ones.
 """
 
 import functools
@@ -213,26 +215,38 @@ def _register_patterns():
 
 
 def zentorch_norm_fusions(fx_graph):
-    """Fuse sandwich norms; return the provider's other norms to native math."""
+    """Fuse sandwich norms."""
     if not (config.pattern_matcher and norm_fusion_enabled()):
         return fx_graph
     _register_patterns()
     fused_inplace = _FUSE_INPLACE.apply(fx_graph)
     fused_out = _FUSE_OUT.apply(fx_graph)
-    restored = _RMS_NORM_RESTORE.apply(fx_graph) if restore_unfused_rms_norm else 0
 
     fused = fused_inplace + fused_out
-    if fused or restored:
+    if fused:
         counters["zentorch"]["zentorch_norm_add_norm_inplace"] += fused_inplace
         counters["zentorch"]["zentorch_norm_add_norm_out"] += fused_out
-        counters["zentorch"]["zentorch_rms_norm_restored"] += restored
         stable_topological_sort(fx_graph)
         fx_graph.lint()
         logger.info(
-            "[zentorch] norm fusions: %d norm_add_norm (%d in place), "
-            "%d unfused rms_norm back to native.",
+            "[zentorch] norm fusions: %d norm_add_norm (%d in place).",
             fused,
             fused_inplace,
-            restored,
         )
+    return fx_graph
+
+
+def zentorch_rms_norm_restore(fx_graph):
+    """Return the provider's norms that no fusion took to native math."""
+    if not (
+        config.pattern_matcher and norm_fusion_enabled() and restore_unfused_rms_norm
+    ):
+        return fx_graph
+    _register_patterns()
+    restored = _RMS_NORM_RESTORE.apply(fx_graph)
+    if restored:
+        counters["zentorch"]["zentorch_rms_norm_restored"] += restored
+        stable_topological_sort(fx_graph)
+        fx_graph.lint()
+        logger.info("[zentorch] %d unfused rms_norm back to native.", restored)
     return fx_graph

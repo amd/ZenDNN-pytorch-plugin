@@ -37,26 +37,8 @@ static void check_valid_common_dtypes_for_qlinear(
     return;
 
   if (input_scales.defined()) {
-    ZENTORCH_CHECK(input.scalar_type() == c10::kChar,
-                   "zentorch_dynamic_qlinear: input_scales requires an int8 "
-                   "input, got ",
-                   input.scalar_type());
-    ZENTORCH_CHECK(input_scales.is_contiguous(),
-                   "zentorch_dynamic_qlinear: input_scales must be contiguous");
-    ZENTORCH_CHECK(input_scales.scalar_type() == c10::kFloat,
-                   "zentorch_dynamic_qlinear: input_scales must be float32, "
-                   "got ",
-                   input_scales.scalar_type());
-    ZENTORCH_CHECK(input_scales.numel() == input.size(0),
-                   "zentorch_dynamic_qlinear: input_scales must have one value "
-                   "per row (",
-                   input.size(0), "), got ", input_scales.numel());
-    // AOCL-DLP rejects f32 source scales paired with bf16 weight scales.
-    ZENTORCH_CHECK(input_scales.scalar_type() == weight_scales.scalar_type(),
-                   "zentorch_dynamic_qlinear: input_scales dtype must match "
-                   "weight_scales, got input_scales ",
-                   input_scales.scalar_type(), " and weight_scales ",
-                   weight_scales.scalar_type());
+    check_int8_input_scales(input, input_scales, weight_scales,
+                            "zentorch_dynamic_qlinear");
   } else {
     const bool is_input_bf16 = (input.scalar_type() == c10::kBFloat16);
     const bool is_input_fp32 = (input.scalar_type() == c10::kFloat);
@@ -123,8 +105,7 @@ static void zentorch_dynamic_qlinear_impl(
 
   set_dynamic_quant_params(params, weight_scales, M, N, is_da8w4, is_e2m1);
   if (static_src) {
-    params.dynamic_quant = false;
-    params.quant_params.src_scale.buff = input_scales.data_ptr();
+    set_int8_input_params(params, input_scales);
   }
 
   zendnnl::lowoha::matmul::matmul_batch_params_t batch_params;

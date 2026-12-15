@@ -34,11 +34,12 @@ from ._graph_preprocess_matcher import preprocess_graph_pass
 from ._woq_linear_binary_binary_fusion import woq_linear_binary_binary_post_op_fusions
 from ._woq_linear_unary_fusion import woq_linear_unary_post_op_fusions
 from ._qlinear_fusion import qlinear_fusion_pass
+from ._rms_norm_int8_pass import handoff_rms_norm_int8
 from ._qop_replacement import replace_with_zentorch_qops
 from ._unary_fusions import zentorch_unary_post_op_fusions
 from ._unary_binary_fusions import zentorch_unary_binary_post_op_fusions
 from ._binary_binary_fusions import zentorch_binary_binary_post_op_fusions
-from ._norm_fusions import zentorch_norm_fusions
+from ._norm_fusions import zentorch_norm_fusions, zentorch_rms_norm_restore
 from ._utils import (
     _is_used_by_zentorch_qlinear,
     fused_ffn_mode,
@@ -141,16 +142,24 @@ def optimize(fx_graph):
         # replace zendnn ops with zendnn custom passes
         optimized_graph = add_zentorch_weight_prepack_ops(optimized_graph)
 
-    # After prepack, so the qlinear node already carries is_weight_prepacked.
-    # A gated or plain layer norm whose only user is that qlinear stores int8
-    # plus per-token scales instead of bf16.
-    optimized_graph = handoff_gated_ln_int8(optimized_graph)
-
     # Gate/up linear + gated activation fusion. Runs after the weight prepack
     # pass, so a frozen gate/up weight reaches the fused op prepacked, and
     # before the linear post-op fusions, which would consume the gate/up linear.
     if fused_ffn_mode() == 2:
         optimized_graph = zentorch_linear_gated_act_fusion(optimized_graph)
+
+    # Sandwich-norm fusion. Before the int8 handoffs, which take the norms it
+    # leaves.
+    optimized_graph = zentorch_norm_fusions(optimized_graph)
+
+    # After prepack, so the qlinear node already carries is_weight_prepacked,
+    # and after the gated activation fusion, which would drop the input_scales
+    # of a rewritten gate/up qlinear. A gated or plain layer norm whose only
+    # user is that qlinear stores int8 plus per-token scales instead of bf16.
+    optimized_graph = handoff_gated_ln_int8(optimized_graph)
+    # The same handoff for zentorch RMSNorm, whose reader may also be the
+    # fused gate/up linear and gated activation.
+    optimized_graph = handoff_rms_norm_int8(optimized_graph)
 
     # do all linear fusions first
     optimized_graph = zentorch_binary_binary_post_op_fusions(optimized_graph)
@@ -171,8 +180,9 @@ def optimize(fx_graph):
     # Fusion of parallel embeddingbags
     optimized_graph = emb_ops_horizontal_fusion(optimized_graph)
 
-    # Sandwich-norm fusion
-    optimized_graph = zentorch_norm_fusions(optimized_graph)
+    # The provider's RMSNorms that neither the sandwich fusion nor the int8
+    # handoff took go back to native math.
+    optimized_graph = zentorch_rms_norm_restore(optimized_graph)
     # constant folding the aten.full ops will avoid fusing them with zentorch_qlinear ops
     if config.freezing:
         optimized_graph = constant_fold_full_ops(optimized_graph)

@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 
 #include <torch/csrc/stable/tensor.h>
@@ -43,5 +44,25 @@ void zentorch_norm_add_norm_(torch::stable::Tensor &input,
                              torch::stable::Tensor &residual,
                              const double &epsilon,
                              const std::string &zentorch_op_name);
+
+// RMS norm of `input` written into `out`. output_dtype=int8 stores symmetric
+// per-row int8 in `out` and one float32 scale per row in `scales`. See
+// RMS_norm.cpp.
+void zentorch_rms_norm_out(const torch::stable::Tensor &input,
+                           const torch::stable::Tensor &weight,
+                           const double &epsilon,
+                           const std::optional<c10::ScalarType> &output_dtype,
+                           const std::string &zentorch_op_name,
+                           torch::stable::Tensor &out,
+                           std::optional<torch::stable::Tensor> scales);
+
+// As above for input + residual: `residual` (Tensor(b!)) receives the sum and
+// `input` is only read.
+void zentorch_add_rms_norm_out(
+    const torch::stable::Tensor &input, const torch::stable::Tensor &weight,
+    torch::stable::Tensor &residual, const double &epsilon,
+    const std::optional<c10::ScalarType> &output_dtype,
+    const std::string &zentorch_op_name, torch::stable::Tensor &out,
+    std::optional<torch::stable::Tensor> scales);
 
 } // namespace zentorch

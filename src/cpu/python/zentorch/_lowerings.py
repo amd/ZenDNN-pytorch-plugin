@@ -1448,6 +1448,20 @@ class _ZentorchNormAddNormInplace(_ZentorchVoidShimFallbackOutBase):
     _zen_shim_name = "aoti_torch_cpu_zentorch_norm_add_norm_"
 
 
+class _ZentorchRmsNormOut(_ZentorchVoidShimFallbackOutBase):
+    """Lowering for `zentorch_rms_norm.out` (void return; mutates `out` and,
+    for an int8 output, `scales`)."""
+
+    _zen_shim_name = "aoti_torch_cpu_zentorch_rms_norm_out"
+
+
+class _ZentorchAddRmsNormOut(_ZentorchVoidShimFallbackOutBase):
+    """Lowering for `zentorch_add_rms_norm.out` (void return; mutates `out`,
+    `residual` and, for an int8 output, `scales`)."""
+
+    _zen_shim_name = "aoti_torch_cpu_zentorch_add_rms_norm_out"
+
+
 class zentorch_Embedding(_ZentorchExternKernelOut):
     """Out-variant lowering for `zentorch_embedding`.
 
@@ -1707,6 +1721,26 @@ register_lowering(
     _shim_routed_handler(
         torch.ops.zentorch.zentorch_norm_add_norm.out,
         _ZentorchNormAddNormOut,
+    )
+)
+
+register_lowering(
+    torch.ops.zentorch.zentorch_rms_norm.out,
+    type_promotion_kind=None,
+)(
+    _shim_routed_handler(
+        torch.ops.zentorch.zentorch_rms_norm.out,
+        _ZentorchRmsNormOut,
+    )
+)
+
+register_lowering(
+    torch.ops.zentorch.zentorch_add_rms_norm.out,
+    type_promotion_kind=None,
+)(
+    _shim_routed_handler(
+        torch.ops.zentorch.zentorch_add_rms_norm.out,
+        _ZentorchAddRmsNormOut,
     )
 )
 
@@ -2422,21 +2456,24 @@ def zentorch_dynamic_qlinear_lowering(
 #
 # Schema (see src/cpu/cpp/LinearGatedAct.cpp):
 #   zentorch_linear_gated_act(Tensor input, Tensor weight,
-#                             Tensor? weight_scales=None, *, str activation,
+#                             Tensor? weight_scales=None, *,
+#                             Tensor? input_scales=None, str activation,
 #                             bool is_weight_prepacked, str zentorch_op_name)
 #                             -> Tensor
 #   zentorch_linear_gated_act.out(Tensor input, Tensor weight,
 #                                 Tensor? weight_scales=None, *,
-#                                 str activation, bool is_weight_prepacked,
+#                                 Tensor? input_scales=None, str activation,
+#                                 bool is_weight_prepacked,
 #                                 str zentorch_op_name, Tensor(a!) out) -> ()
 #
 # `weight_scales` (DA8W8 / DA8W4) is the trailing optional positional, so an
-# absent one is filled by fill_non_provided_args.
+# absent one is filled by fill_non_provided_args. input_scales, when set, is a
+# per-row scale for an int8 input. That path writes bf16.
 #
 # As for zentorch_dynamic_qlinear, the functional op lowers to a stock
 # ExternKernelOut bound to the `.out` overload: Inductor allocates and reuses
 # the [M, I] output buffer and calls the out-first
-# `..._linear_gated_act_out` C-shim on cpp_wrapper.
+# `..._linear_gated_act_out_v2` C-shim on cpp_wrapper.
 # -----------------------------------------------------------------------------
 
 
@@ -2455,7 +2492,8 @@ class zentorch_LinearGatedAct(ExternKernelOut):
             constant_args,
             kwargs,
             op_overload=torch.ops.zentorch.zentorch_linear_gated_act.out,
-            cpp_kernel_name="aoti_torch_cpu_zentorch_linear_gated_act_out",
+            # v2 carries the optional `input_scales` schema arg (int8 input).
+            cpp_kernel_name="aoti_torch_cpu_zentorch_linear_gated_act_out_v2",
         )
 
     def codegen(self, wrapper):
@@ -2464,7 +2502,14 @@ class zentorch_LinearGatedAct(ExternKernelOut):
 
     @classmethod
     def create(
-        cls, input, weight, weight_scales, activation, is_weight_prepacked, name
+        cls,
+        input,
+        weight,
+        weight_scales,
+        input_scales,
+        activation,
+        is_weight_prepacked,
+        name,
     ):
         # The kernel reads every tensor through a raw data_ptr().
         input = cls.require_contiguous(cls.realize_input(input))
@@ -2481,22 +2526,30 @@ class zentorch_LinearGatedAct(ExternKernelOut):
             weight_scales = cls.require_contiguous(cls.realize_input(weight_scales))
             inputs.append(weight_scales)
 
+        kwargs = {
+            "activation": activation,
+            "is_weight_prepacked": is_weight_prepacked,
+            "zentorch_op_name": name,
+        }
+        out_dtype = input.get_dtype()
+        if input_scales is not None:
+            kwargs["input_scales"] = cls.unwrap_storage_for_input(
+                cls.require_contiguous(cls.realize_input(input_scales))
+            )
+            out_dtype = torch.bfloat16
+
         device = input.get_device()
         assert device is not None
 
         return zentorch_LinearGatedAct(
             layout=FixedLayout(
                 device=device,
-                dtype=input.get_dtype(),
+                dtype=out_dtype,
                 size=output_size,
             ),
             inputs=inputs,
             constant_args=(),
-            kwargs={
-                "activation": activation,
-                "is_weight_prepacked": is_weight_prepacked,
-                "zentorch_op_name": name,
-            },
+            kwargs=kwargs,
         )
 
     def apply_constraint(self):
@@ -2511,6 +2564,7 @@ def zentorch_linear_gated_act_lowering(
     input: TensorBox,
     weight: TensorBox,
     weight_scales: TensorBox = None,
+    input_scales: TensorBox = None,
     activation="silu",
     is_weight_prepacked=False,
     zentorch_op_name="zentorch::zentorch_linear_gated_act",
@@ -2523,6 +2577,7 @@ def zentorch_linear_gated_act_lowering(
             input,
             weight,
             weight_scales,
+            input_scales,
             activation,
             is_weight_prepacked,
             zentorch_op_name,

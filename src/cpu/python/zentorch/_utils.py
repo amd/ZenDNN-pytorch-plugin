@@ -12,6 +12,8 @@ import collections
 import importlib.util
 from typing import Any, List, Optional
 
+from torch.fx.experimental.symbolic_shapes import statically_known_true
+
 # import the custom logging module
 from ._logging import get_logger
 from ._fp16_capabilities import is_fp16_capable
@@ -90,6 +92,29 @@ def node_val(node: Any) -> Optional[torch.Tensor]:
         return None
     val = node.meta.get("val")
     return val if isinstance(val, torch.Tensor) else None
+
+
+def is_da8w8_weight(weight, weight_scales, k) -> bool:
+    """int8 ``[N, k]`` weight with one scale per output channel.
+
+    That is DA8W8. The scales are ``{N}`` or ``{1, N}``, so their numel is
+    ``N``. Those sizes live on the weight and stay concrete. MXFP4 is uint8.
+    DA8W4 is int32 ``[N, K/8]`` or int8 ``[N, K/2]`` with scales ``{G, N}``,
+    and with a single group those are per channel too, so the width has to
+    be ``k``. Callers take ``k`` from a parameter, whose size stays static
+    when the activation's is symbolic.
+    """
+    if (
+        weight is None
+        or weight_scales is None
+        or weight.dtype != torch.int8
+        or weight.ndim != 2
+        or weight_scales.ndim not in (1, 2)
+    ):
+        return False
+    return weight_scales.numel() == weight.shape[0] and statically_known_true(
+        weight.shape[1] == k
+    )
 
 
 # Compare all the args are same dtype or not

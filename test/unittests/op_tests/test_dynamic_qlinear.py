@@ -130,6 +130,41 @@ class Test_DynamicQLinear(QLinearTestCase):
                 is_weight_prepacked=True,
             )
 
+    @QLinearTestCase.hypothesis_params_qlinear_itr(
+        # input_scales takes a 2-D input.
+        input_dim_opt_list=[2],
+        q_weight_list_opt_list=q_weight_list_opt,
+        bias_opt_list=[0],
+        q_granularity_opt_list=["per_channel"],
+        dtype_list=qlinear_dtypes,
+        # The s8s8 kernel needs K % 4 == 0; K is truncated below.
+        kRange=Range(DYNAMIC_QLINEAR_K_OPT[0], DYNAMIC_QLINEAR_K_OPT[-1]),
+    )
+    @torch.inference_mode()
+    def test_prequantized_s8_input(self, q_weight_idx, **kwargs):
+        """An S8 activation with scales must not be quantized again."""
+        if not torch.ops.zentorch.zentorch_is_avx512_supported():
+            self.skipTest("AVX512 not supported")
+
+        src = self.data.x_for_qlinear["bfloat16"][2]
+        k = src.shape[-1] // 4 * 4
+        src = src[:, :k].contiguous()
+        src_scales = src.float().abs().amax(dim=1, keepdim=True).div(127)
+        src_scales.clamp_(min=1e-10)
+        src_s8 = torch.round(src.float() / src_scales).to(torch.int8)
+        weight_s8 = self.data.y_int8[q_weight_idx][:, :k].contiguous()
+        weight_scales = self.data.y_scales["per_channel"].abs().add(0.01).unsqueeze(0)
+
+        out = torch.ops.zentorch.zentorch_dynamic_qlinear(
+            src_s8, weight_s8, weight_scales, None, input_scales=src_scales
+        )
+        reference = (
+            (src_s8.float() * src_scales)
+            @ (weight_s8.float() * weight_scales.squeeze(0).unsqueeze(1)).t()
+        ).to(torch.bfloat16)
+        self.assertEqual(out.dtype, torch.bfloat16)
+        self.assertEqual(reference, out, atol=2e-1, rtol=2e-2)
+
 
 if __name__ == "__main__":
     run_tests()

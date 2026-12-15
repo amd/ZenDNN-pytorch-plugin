@@ -37,13 +37,14 @@ void check_gated_activation(std::string_view activation) {
 // (only meaningful when weight_scales is given). The dynamic-quant mode is
 // always inferred, since the matmul depends on it. Prepacked DA8W8 and DA8W4
 // weights are accepted, as in zentorch_dynamic_qlinear. The other checks
-// run only with ZENTORCH_ENABLE_CHECKS=1; the graph fusion only emits calls
+// run only with ZENTORCH_ENABLE_CHECKS=1; the graph passes only emit calls
 // that satisfy them.
 bool check_linear_gated_act_inputs(
     const torch::stable::Tensor &input, const torch::stable::Tensor &weight,
     const std::optional<torch::stable::Tensor> &weight_scales,
+    const std::optional<torch::stable::Tensor> &input_scales,
     bool is_weight_prepacked) {
-  const bool quantized = weight_scales.has_value() && weight_scales->defined();
+  const bool quantized = tensor_defined(weight_scales);
   const bool is_da8w4 =
       quantized && check_weight_and_infer_is_da8w4(input, weight);
   if (!zentorch_checks_enabled()) {
@@ -52,10 +53,16 @@ bool check_linear_gated_act_inputs(
 
   ZENTORCH_CHECK(input.dim() == 2, kOpName, ": input must be 2-D, got ",
                  input.dim(), "-D");
-  // The [M, I] output is written directly, which ZenDNN supports only with a
-  // fused gated-activation writer; fp32 has none at any M.
-  ZENTORCH_CHECK(input.scalar_type() == c10::ScalarType::BFloat16, kOpName,
-                 ": only bfloat16 inputs are supported");
+  if (tensor_defined(input_scales)) {
+    ZENTORCH_CHECK(quantized, kOpName,
+                   ": input_scales requires a quantized weight");
+    check_int8_input_scales(input, *input_scales, *weight_scales, kOpName);
+  } else {
+    // The [M, I] output is written directly, which ZenDNN supports only with
+    // a fused gated-activation writer; fp32 has none at any M.
+    ZENTORCH_CHECK(input.scalar_type() == c10::ScalarType::BFloat16, kOpName,
+                   ": only bfloat16 inputs are supported");
+  }
   ZENTORCH_CHECK(weight.dim() == 2, kOpName,
                  ": weight must be 2-D [2I, K-dim], got ", weight.dim(), "-D");
   ZENTORCH_CHECK(weight.is_contiguous(), kOpName,
@@ -91,17 +98,27 @@ linear_gated_act_out_size(const torch::stable::Tensor &input,
   return out_size;
 }
 
+// An int8 input (input_scales given) writes bf16; a bf16 input keeps its
+// dtype.
+c10::ScalarType
+linear_gated_act_out_dtype(const torch::stable::Tensor &input,
+                           const std::optional<torch::stable::Tensor> &scales) {
+  return tensor_defined(scales) ? c10::ScalarType::BFloat16
+                                : input.scalar_type();
+}
+
 // ZenDNN writes act(gate) * up straight into the [M, I] output (ldc = I).
 // That needs a route with a fused gated-activation writer, which ZenDNN lacks
 // for fp32 inputs at any M and with a gate/up bias at prompt-sized M (those
 // calls fail with error_tight_dst_no_fused_writer). So the op takes bf16
-// inputs and has no bias.
+// inputs, or int8 ones with input_scales, which write bf16, and has no bias.
 void run_linear_gated_act(
     const torch::stable::Tensor &input, const torch::stable::Tensor &weight,
-    const std::optional<torch::stable::Tensor> &weight_scales, bool is_da8w4,
+    const std::optional<torch::stable::Tensor> &weight_scales,
+    const std::optional<torch::stable::Tensor> &input_scales, bool is_da8w4,
     std::string_view activation, bool is_weight_prepacked,
     const std::string &zentorch_op_name, torch::stable::Tensor &out) {
-  const bool quantized = weight_scales.has_value() && weight_scales->defined();
+  const bool quantized = tensor_defined(weight_scales);
 
   zendnnl::lowoha::matmul::matmul_gated_act_params gated_act;
   gated_act.act =
@@ -124,6 +141,9 @@ void run_linear_gated_act(
   params.dtypes.compute = data_type_t::none;
   if (quantized) {
     set_dynamic_quant_params(params, *weight_scales, M, N, is_da8w4);
+    if (tensor_defined(input_scales)) {
+      set_int8_input_params(params, *input_scales);
+    }
   }
   if (is_weight_prepacked) {
     params.mem_format_b = 'r';
@@ -146,7 +166,7 @@ void run_linear_gated_act(
                  ": matmul_direct with gated activation '",
                  std::string(activation), "' failed (M=", M, ", K=", K,
                  ", N=", N, quantized ? (is_da8w4 ? ", DA8W4" : ", DA8W8") : "",
-                 ")");
+                 tensor_defined(input_scales) ? ", int8 input" : "", ")");
 }
 
 } // namespace
@@ -154,10 +174,12 @@ void run_linear_gated_act(
 // act(gate) * up for gate_up = x @ W13.T, a merged [gate | up] projection
 // with 2I output features, for a 2-D input [M, K]; returns [M, I]. W13 is
 // bf16, or DA8W8 (int8 [2I, K]) / DA8W4 (packed int8 [2I, K/2] or int32
-// [2I, K/8]) when weight_scales is given.
+// [2I, K/8]) when weight_scales is given. input_scales marks an input already
+// quantized to int8 per row; the result is then bf16.
 torch::stable::Tensor zentorch_linear_gated_act(
     const torch::stable::Tensor &input, const torch::stable::Tensor &weight,
     const std::optional<torch::stable::Tensor> &weight_scales,
+    const std::optional<torch::stable::Tensor> &input_scales,
     std::string_view activation, bool is_weight_prepacked,
     std::string zentorch_op_name) {
   ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
@@ -165,11 +187,12 @@ torch::stable::Tensor zentorch_linear_gated_act(
 
   check_gated_activation(activation);
   const bool is_da8w4 = check_linear_gated_act_inputs(
-      input, weight, weight_scales, is_weight_prepacked);
+      input, weight, weight_scales, input_scales, is_weight_prepacked);
   auto out =
-      torch::stable::new_empty(input, linear_gated_act_out_size(input, weight));
-  run_linear_gated_act(input, weight, weight_scales, is_da8w4, activation,
-                       is_weight_prepacked, zentorch_op_name, out);
+      torch::stable::new_empty(input, linear_gated_act_out_size(input, weight),
+                               linear_gated_act_out_dtype(input, input_scales));
+  run_linear_gated_act(input, weight, weight_scales, input_scales, is_da8w4,
+                       activation, is_weight_prepacked, zentorch_op_name, out);
 
   ZENTORCH_LOG(INFO) << "Finished executing: " << __FUNCTION__ << "!\n";
   return out;
@@ -178,6 +201,7 @@ torch::stable::Tensor zentorch_linear_gated_act(
 void zentorch_linear_gated_act_out(
     const torch::stable::Tensor &input, const torch::stable::Tensor &weight,
     const std::optional<torch::stable::Tensor> &weight_scales,
+    const std::optional<torch::stable::Tensor> &input_scales,
     std::string_view activation, bool is_weight_prepacked,
     std::string zentorch_op_name, torch::stable::Tensor &out) {
   ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
@@ -185,30 +209,31 @@ void zentorch_linear_gated_act_out(
 
   check_gated_activation(activation);
   const bool is_da8w4 = check_linear_gated_act_inputs(
-      input, weight, weight_scales, is_weight_prepacked);
+      input, weight, weight_scales, input_scales, is_weight_prepacked);
   if (zentorch_checks_enabled()) {
     const auto out_size = linear_gated_act_out_size(input, weight);
-    ZENTORCH_CHECK(out.scalar_type() == input.scalar_type() &&
-                       out.is_contiguous() && out.sizes().equals(out_size),
-                   kOpName,
-                   ".out: out must be a contiguous tensor of the input dtype "
-                   "with the input shape and last dim ",
-                   out_size.back());
+    ZENTORCH_CHECK(
+        out.scalar_type() == linear_gated_act_out_dtype(input, input_scales) &&
+            out.is_contiguous() && out.sizes().equals(out_size),
+        kOpName,
+        ".out: out must be a contiguous tensor of the input dtype (bfloat16 "
+        "for an int8 input) with the input shape and last dim ",
+        out_size.back());
   }
-  run_linear_gated_act(input, weight, weight_scales, is_da8w4, activation,
-                       is_weight_prepacked, zentorch_op_name, out);
+  run_linear_gated_act(input, weight, weight_scales, input_scales, is_da8w4,
+                       activation, is_weight_prepacked, zentorch_op_name, out);
 
   ZENTORCH_LOG(INFO) << "Finished executing: " << __FUNCTION__ << "!\n";
 }
 
 STABLE_TORCH_LIBRARY_FRAGMENT(zentorch, m) {
   m.def("zentorch_linear_gated_act(Tensor input, Tensor weight, "
-        "Tensor? weight_scales=None, *, "
+        "Tensor? weight_scales=None, *, Tensor? input_scales=None, "
         "str activation='silu', bool is_weight_prepacked=False, "
         "str zentorch_op_name='zentorch::zentorch_linear_gated_act') "
         "-> Tensor");
   m.def("zentorch_linear_gated_act.out(Tensor input, Tensor weight, "
-        "Tensor? weight_scales=None, *, "
+        "Tensor? weight_scales=None, *, Tensor? input_scales=None, "
         "str activation='silu', bool is_weight_prepacked=False, "
         "str zentorch_op_name='zentorch::zentorch_linear_gated_act.out', "
         "Tensor(a!) out) -> ()");

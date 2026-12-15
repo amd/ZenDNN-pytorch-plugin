@@ -33,7 +33,7 @@ from torch._inductor.pattern_matcher import (
 )
 from torch.fx.graph import Graph
 
-from ._utils import counters
+from ._utils import counters, is_da8w8_weight
 
 zt_ops = torch.ops.zentorch
 hop_op = torch.ops.higher_order.auto_functionalized_v2
@@ -65,27 +65,6 @@ def _qlinear_node(match):
     return None
 
 
-def _is_da8w8_weight(weight, weight_scales) -> bool:
-    """int8 weight with one scale per output channel.
-
-    That is DA8W8. The scales are ``{N}`` or ``{1, N}``, so their numel is
-    ``N``. Those sizes live on the weight and stay concrete. MXFP4 is uint8.
-    DA8W4 is int32 ``[N, K/8]`` or int8 ``[N, K/2]`` with per-group scales
-    ``{G, N}`` and ``G > 1``. The activation K is not consulted: concat
-    makes it symbolic (``3 * dim``), and comparing it to the weight width
-    cannot be proved.
-    """
-    if (
-        weight is None
-        or weight_scales is None
-        or weight.dtype != torch.int8
-        or weight.ndim != 2
-        or weight_scales.ndim not in (1, 2)
-    ):
-        return False
-    return weight_scales.numel() == weight.shape[0]
-
-
 def _int8_affine_ok(value) -> bool:
     """An absent norm weight or bias is valid. A present one must be f32 or
     bf16: the int8 kernel rejects fp16, which the float norm still accepts.
@@ -94,6 +73,18 @@ def _int8_affine_ok(value) -> bool:
         return True
     tensor = _val(value)
     return tensor is not None and tensor.dtype in (torch.float32, torch.bfloat16)
+
+
+def _norm_width(hop, activation):
+    """The norm output's width. The activation's can be symbolic, so it is
+    taken from the norm weight or bias when there is one, as a parameter's
+    size stays static. With concat the output is [gate, input, norm]."""
+    for name in ("weight", "bias"):
+        affine = _val(hop.kwargs.get(name))
+        if affine is not None:
+            width = affine.shape[-1]
+            return 3 * width if hop.kwargs.get("concat", False) else width
+    return activation.shape[-1]
 
 
 def can_handoff_gated_ln_int8(match: Match) -> bool:
@@ -116,7 +107,7 @@ def can_handoff_gated_ln_int8(match: Match) -> bool:
         return False
     weight = _val(qlinear.args[1]) if len(qlinear.args) > 1 else None
     weight_scales = _val(qlinear.args[2]) if len(qlinear.args) > 2 else None
-    if not _is_da8w8_weight(weight, weight_scales):
+    if not is_da8w8_weight(weight, weight_scales, _norm_width(hop, activation_val)):
         return False
     source = _val(hop.kwargs.get("input"))
     if source is None or source.dtype != dtype:

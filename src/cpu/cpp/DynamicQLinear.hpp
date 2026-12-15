@@ -142,6 +142,45 @@ check_dynamic_quant_weight_scales(const torch::stable::Tensor &weight_scales,
                  "path must normalize it");
 }
 
+// `input_scales` marks a 2-D `input` already quantized to int8, with one
+// float32 scale per row. Checked only with ZENTORCH_ENABLE_CHECKS=1.
+inline void check_int8_input_scales(const torch::stable::Tensor &input,
+                                    const torch::stable::Tensor &input_scales,
+                                    const torch::stable::Tensor &weight_scales,
+                                    std::string_view op_name) {
+  if (!zentorch_checks_enabled()) {
+    return;
+  }
+  ZENTORCH_CHECK(input.scalar_type() == c10::kChar, op_name,
+                 ": input_scales requires an int8 input, got ",
+                 input.scalar_type());
+  ZENTORCH_CHECK(input_scales.is_contiguous(), op_name,
+                 ": input_scales must be contiguous");
+  ZENTORCH_CHECK(input_scales.scalar_type() == c10::kFloat, op_name,
+                 ": input_scales must be float32, got ",
+                 input_scales.scalar_type());
+  ZENTORCH_CHECK(input_scales.numel() == input.size(0), op_name,
+                 ": input_scales must have one value per row (", input.size(0),
+                 "), got ", input_scales.numel());
+  // AOCL-DLP rejects f32 source scales paired with bf16 weight scales.
+  ZENTORCH_CHECK(input_scales.scalar_type() == weight_scales.scalar_type(),
+                 op_name,
+                 ": input_scales dtype must match weight_scales, got "
+                 "input_scales ",
+                 input_scales.scalar_type(), " and weight_scales ",
+                 weight_scales.scalar_type());
+}
+
+// Turns the params set_dynamic_quant_params filled into those of an int8
+// activation: the GEMM reads `input_scales` and does not quantize again.
+inline void
+set_int8_input_params(zendnnl::lowoha::matmul::matmul_params &params,
+                      const torch::stable::Tensor &input_scales) {
+  params.dtypes.src = data_type_t::s8;
+  params.dynamic_quant = false;
+  params.quant_params.src_scale.buff = input_scales.data_ptr();
+}
+
 // Dynamic-quantization linear op (DA8W8 / DA8W4).
 // `input_scales`, when set, means `input` is already per-token int8. The GEMM
 // uses those values and scales directly and does not quantize the activation.

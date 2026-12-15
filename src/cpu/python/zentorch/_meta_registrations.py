@@ -80,14 +80,17 @@ def meta_zentorch_linear_gated_act(
     input,
     weight,
     weight_scales=None,
+    input_scales=None,
     activation="silu",
     is_weight_prepacked=False,
     zentorch_op_name="zentorch::zentorch_linear_gated_act",
 ):
     # weight is the merged [2I, K] gate/up projection; the output is [M, I].
+    # An int8 input (input_scales set) writes bf16.
     out_dim = list(input.size())
     out_dim[-1] = weight.size(0) // 2
-    return input.new_empty(out_dim)
+    dtype = torch.bfloat16 if input_scales is not None else input.dtype
+    return input.new_empty(out_dim, dtype=dtype)
 
 
 @register_meta("zentorch_linear_gated_act", "out")
@@ -95,6 +98,7 @@ def meta_zentorch_linear_gated_act_out(
     input,
     weight,
     weight_scales=None,
+    input_scales=None,
     activation="silu",
     is_weight_prepacked=False,
     zentorch_op_name="zentorch::zentorch_linear_gated_act.out",
@@ -648,6 +652,33 @@ def meta_zentorch_rms_norm(
     zentorch_op_name="zentorch::zentorch_rms_norm",
 ):
     return input.new_empty(input.size())
+
+
+@register_meta("zentorch_rms_norm", "out")
+def meta_zentorch_rms_norm_out(
+    input,
+    weight,
+    epsilon,
+    output_dtype=None,
+    zentorch_op_name="zentorch::zentorch_rms_norm",
+    out=None,
+    scales=None,
+):
+    return
+
+
+@register_meta("zentorch_add_rms_norm", "out")
+def meta_zentorch_add_rms_norm_out(
+    input,
+    weight,
+    residual,
+    epsilon,
+    output_dtype=None,
+    zentorch_op_name="zentorch::zentorch_add_rms_norm",
+    out=None,
+    scales=None,
+):
+    return
 
 
 @register_meta("zentorch_hstu_mha", "out")
@@ -1318,10 +1349,10 @@ make_fallback(
 )
 make_fallback(torch.ops.zentorch.zentorch_horizontal_embedding_bag_group)
 make_fallback(torch.ops.zentorch.zentorch_horizontal_embedding_group)
-# `zentorch_rms_norm`, `zentorch_add_rms_norm_`, (`zentorch_quant_embedding_bag.{default,out}`, `zentorch_embedding`,
-# `zentorch_horizontal_quant_embedding_bag_group.{default,out}`), zentorch_dynamic_qlinear, zentorch_fused_moe,
-# zentorch_fused_ffn_concat and zentorch_linear_gated_act.out are routed through dedicated AOTI shims via
-# `register_lowering` in `_lowerings.py` (so cpp_wrapper
+# `zentorch_rms_norm{,.out}`, `zentorch_add_rms_norm{_,.out}`, (`zentorch_quant_embedding_bag.{default,out}`,
+# `zentorch_embedding`, `zentorch_horizontal_quant_embedding_bag_group.{default,out}`), zentorch_dynamic_qlinear,
+# zentorch_fused_moe, zentorch_fused_ffn_concat and zentorch_linear_gated_act.out are routed through dedicated AOTI
+# shims via `register_lowering` in `_lowerings.py` (so cpp_wrapper
 # emits a direct `aoti_torch_cpu_zentorch_*` C-shim call instead of the slow
 # `custom_op_wrapper` Python path); they must NOT go through `make_fallback`.
 make_fallback(torch.ops.zentorch.zentorch_weight_prepack_for_linear)

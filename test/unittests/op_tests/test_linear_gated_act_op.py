@@ -26,7 +26,7 @@ from unittest_utils import (  # noqa: E402
     _clear_weight_cache,
 )
 
-# zentorch_linear_gated_act takes bf16 inputs only.
+# zentorch_linear_gated_act takes bf16 inputs, or int8 ones with input_scales.
 supported_dtypes_bf16 = [d for d in supported_dtypes if d == "bfloat16"]
 
 # "gelu" and "gelu_tanh" map to the same ZenDNN gelu_and_mul.
@@ -59,10 +59,18 @@ DA8W4_SHAPES = {
 
 
 def gated_act_output_buffer(x, w13):
-    """NaN-filled [M, I] output buffer for a [2I, K] gate/up weight."""
-    return torch.full(
-        (x.shape[0], w13.shape[0] // 2), float("nan"), dtype=x.dtype
-    )
+    """NaN-filled [M, I] output buffer for a [2I, K] gate/up weight. An int8
+    input writes bf16."""
+    dtype = torch.bfloat16 if x.dtype == torch.int8 else x.dtype
+    return torch.full((x.shape[0], w13.shape[0] // 2), float("nan"), dtype=dtype)
+
+
+def quantize_per_row(x):
+    """int8 rows and one float32 scale per row, the symmetric quantization the
+    RMSNorm int8 handoff stores."""
+    scales = x.float().abs().amax(dim=1).clamp(min=1e-8) / 127.0
+    quantized = torch.round(x.float() / scales.unsqueeze(1)).clamp(-128, 127)
+    return quantized.to(torch.int8), scales
 
 
 @unittest.skipIf(not has_zentorch, "ZENTORCH is not installed")
@@ -209,6 +217,96 @@ class Test_Linear_Gated_Act(GroupMatmulTestCase):
                     )
                     self.assertFalse(torch.isnan(output).any())
                     self.assertEqual(output.float(), ref, atol=ATOL, rtol=RTOL)
+
+    @GroupMatmulTestCase.hypothesis_params_group_matmul_itr(
+        dtype_list=supported_dtypes_bf16,
+        bias_opt_list=[False],
+        k_list=GROUP_MATMUL_INT8_GATED_K_VALUES,
+        weight_mode=GroupMatmulWeights.INT8,
+    )
+    @torch.inference_mode()
+    def test_linear_gated_act_da8w8_int8_input(self, dtype):
+        x = self.data.inputs[0]
+        w13 = self.data.w13_weights_gated[0]
+        w13_scale = self.data.w13_scales_gated[0]
+        x_int8, input_scales = quantize_per_row(x)
+        prepacked = torch.ops.zentorch.zentorch_weight_prepack_for_dynamic_qlinear(
+            w13.clone(), False, per_token_src_scale=True
+        )
+        for activation in GATED_ACTIVATIONS:
+            for out_variant, is_prepacked in (
+                (False, False), (True, False), (False, True), (True, True)
+            ):
+                if is_prepacked and WEIGHT_CACHE_OFF:
+                    continue
+                with self.subTest(
+                    activation=activation,
+                    out_variant=out_variant,
+                    prepacked=is_prepacked,
+                ):
+                    # The bf16 call quantizes each row the same way.
+                    results = []
+                    for x_, kwargs in (
+                        (x, {}), (x_int8, {"input_scales": input_scales})
+                    ):
+                        _clear_weight_cache()
+                        results.append(
+                            self._run_op(
+                                x_,
+                                prepacked if is_prepacked else w13.clone(),
+                                activation,
+                                out_variant,
+                                weight_scales=w13_scale,
+                                is_weight_prepacked=is_prepacked,
+                                **kwargs,
+                            )
+                        )
+                    expected, output = results
+                    self.assertEqual(output.dtype, torch.bfloat16)
+                    self.assertEqual(output, expected, atol=0, rtol=0)
+
+    @unittest.skipUnless(CHECKS_ENABLED, "Set ZENTORCH_ENABLE_CHECKS=1 before running")
+    @GroupMatmulTestCase.hypothesis_params_group_matmul_itr(
+        dtype_list=supported_dtypes_bf16,
+        bias_opt_list=[False],
+        k_list=GROUP_MATMUL_INT8_GATED_K_VALUES,
+        weight_mode=GroupMatmulWeights.INT8,
+    )
+    @torch.inference_mode()
+    def test_linear_gated_act_invalid_int8_inputs(self, dtype):
+        x = self.data.inputs[0]
+        w13 = self.data.w13_weights_gated[0]
+        w13_scale = self.data.w13_scales_gated[0]
+        x_int8, input_scales = quantize_per_row(x)
+        cases = {
+            "bf16 input": (x, w13, w13_scale, input_scales),
+            "no weight_scales": (x_int8, w13, None, input_scales),
+            "bf16 input_scales": (x_int8, w13, w13_scale, input_scales.bfloat16()),
+        }
+        if x.shape[0] > 1:
+            cases.update(
+                {
+                    "input_scales per tensor": (
+                        x_int8, w13, w13_scale, input_scales[:1]
+                    ),
+                    "strided input_scales": (
+                        x_int8, w13, w13_scale, input_scales.repeat(2)[::2]
+                    ),
+                }
+            )
+        for name, (x_, w13_, scale_, input_scales_) in cases.items():
+            with self.subTest(case=name), self.assertRaises(RuntimeError):
+                self._run_op(
+                    x_, w13_, "silu", weight_scales=scale_, input_scales=input_scales_
+                )
+        with self.assertRaises(RuntimeError):
+            torch.ops.zentorch.zentorch_linear_gated_act.out(
+                x_int8,
+                w13,
+                weight_scales=w13_scale,
+                input_scales=input_scales,
+                out=gated_act_output_buffer(x, w13).float(),
+            )
 
     @GroupMatmulTestCase.hypothesis_params_group_matmul_itr(
         dtype_list=supported_dtypes_bf16, bias_opt_list=[False], **DA8W4_SHAPES,

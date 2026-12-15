@@ -19,13 +19,26 @@ from unittest_utils import (  # noqa: 402
     zentorch,
 )
 
-# Tensor validation runs only with ZENTORCH_ENABLE_CHECKS=1, which zentorch
-# reads once at startup.
+# Apart from the int8 output's arguments, tensor validation runs only with
+# ZENTORCH_ENABLE_CHECKS=1, which zentorch reads once at startup.
 CHECKS_ENABLED = os.environ.get("ZENTORCH_ENABLE_CHECKS") == "1"
+
+# The int8 output path takes bfloat16 input only.
+supported_dtypes_bf16 = [d for d in supported_dtypes if d == "bfloat16"]
 
 
 @unittest.skipIf(not has_zentorch, "ZENTORCH is not installed")
 class Test_RMS_Norm(RmsNormTestCase):
+    @staticmethod
+    def _quantize_reference(output):
+        # One symmetric scale per flattened row, floored to avoid a zero
+        # division, then round-half-even. The kernel quantizes the fp32 norm
+        # row, so the int8 values may differ from this by one.
+        rows = output.reshape(-1, output.shape[-1]).float()
+        scales = rows.abs().amax(dim=-1).div(127).clamp(min=1e-10)
+        quantized = torch.round(rows / scales.unsqueeze(-1)).to(torch.int8)
+        return quantized.reshape_as(output), scales
+
     @RmsNormTestCase.hypothesis_params_rms_norm_itr(
         dtype_list=supported_dtypes,
     )
@@ -187,6 +200,155 @@ class Test_RMS_Norm(RmsNormTestCase):
         for name, call in cases.items():
             with self.subTest(case=name), self.assertRaisesRegex(
                 RuntimeError, "must have the dtype of 'input'"
+            ):
+                call()
+
+    @RmsNormTestCase.hypothesis_params_rms_norm_itr(
+        dtype_list=supported_dtypes_bf16
+    )
+    def test_rms_norm_out_int8(self):
+        # 3-D, so the outer dims are flattened into rows.
+        input = torch.stack((self.data.rms_input, self.data.rms_residual))
+        weight = self.data.rms_weight
+        epsilon = 1e-6
+        ref = torch.ops.zentorch.zentorch_rms_norm(input, weight, epsilon)
+        ref_quantized, ref_scales = self._quantize_reference(ref)
+
+        out = torch.empty_like(input, dtype=torch.int8)
+        scales = torch.empty(2 * self.data.batch_size, dtype=torch.float32)
+        torch.ops.zentorch.zentorch_rms_norm.out(
+            input, weight, epsilon, output_dtype=torch.int8, out=out, scales=scales
+        )
+        self.assertEqual(ref_scales, scales, atol=1e-3, rtol=1e-2)
+        self.assertEqual(ref_quantized, out, atol=1, rtol=0)
+
+    @RmsNormTestCase.hypothesis_params_rms_norm_itr(
+        dtype_list=supported_dtypes
+    )
+    def test_rms_norm_out_float(self):
+        input = self.data.rms_input
+        weight = self.data.rms_weight
+        epsilon = 1e-6
+        out = torch.empty_like(input)
+        torch.ops.zentorch.zentorch_rms_norm.out(input, weight, epsilon, out=out)
+        self.assertEqual(
+            torch.ops.zentorch.zentorch_rms_norm(input, weight, epsilon),
+            out,
+            atol=0,
+            rtol=0,
+        )
+
+    @RmsNormTestCase.hypothesis_params_rms_norm_itr(
+        dtype_list=supported_dtypes_bf16
+    )
+    def test_add_rms_norm_out_int8(self):
+        input = self.data.rms_input
+        input_before = input.clone()
+        residual = self.data.rms_residual.clone()
+        weight = self.data.rms_weight
+        epsilon = 1e-6
+        ref_input = input.clone()
+        ref_residual = residual.clone()
+        torch.ops.zentorch.zentorch_add_rms_norm_(
+            ref_input, weight, ref_residual, epsilon
+        )
+        ref_quantized, ref_scales = self._quantize_reference(ref_input)
+
+        out = torch.empty_like(input, dtype=torch.int8)
+        scales = torch.empty(self.data.batch_size, dtype=torch.float32)
+        torch.ops.zentorch.zentorch_add_rms_norm.out(
+            input,
+            weight,
+            residual,
+            epsilon,
+            output_dtype=torch.int8,
+            out=out,
+            scales=scales,
+        )
+        self.assertEqual(input_before, input, atol=0, rtol=0)
+        self.assertEqual(ref_residual, residual, atol=0, rtol=0)
+        self.assertEqual(ref_scales, scales, atol=1e-3, rtol=1e-2)
+        self.assertEqual(ref_quantized, out, atol=1, rtol=0)
+
+    @RmsNormTestCase.hypothesis_params_rms_norm_itr(
+        dtype_list=supported_dtypes_bf16
+    )
+    def test_rms_norm_out_rejects_bad_int8_args(self):
+        # Checked without ZENTORCH_ENABLE_CHECKS: ZenDNN writes `out` and
+        # `scales` through raw pointers.
+        ops = torch.ops.zentorch
+        eps = 1e-6
+        bf16 = self.data.rms_input
+        weight = self.data.rms_weight
+        rows = self.data.batch_size
+        int8 = torch.empty_like(bf16, dtype=torch.int8)
+        cases = {
+            "requires a scales tensor": lambda: ops.zentorch_rms_norm.out(
+                bf16, weight, eps, output_dtype=torch.int8, out=int8
+            ),
+            "scales must be a contiguous float32 vector": lambda: (
+                ops.zentorch_rms_norm.out(
+                    bf16,
+                    weight,
+                    eps,
+                    output_dtype=torch.int8,
+                    out=int8,
+                    scales=torch.empty(rows - 1),
+                )
+            ),
+            "requires a bfloat16 input": lambda: ops.zentorch_rms_norm.out(
+                bf16.float(),
+                weight.float(),
+                eps,
+                output_dtype=torch.int8,
+                out=int8,
+                scales=torch.empty(rows),
+            ),
+            "out must be int8": lambda: ops.zentorch_add_rms_norm.out(
+                bf16,
+                weight,
+                self.data.rms_residual.clone(),
+                eps,
+                output_dtype=torch.int8,
+                out=bf16.clone(),
+                scales=torch.empty(rows),
+            ),
+        }
+        for message, call in cases.items():
+            with self.subTest(case=message), self.assertRaisesRegex(
+                RuntimeError, message
+            ):
+                call()
+
+    @unittest.skipUnless(CHECKS_ENABLED, "Set ZENTORCH_ENABLE_CHECKS=1 before running")
+    @RmsNormTestCase.hypothesis_params_rms_norm_itr(
+        dtype_list=supported_dtypes_bf16
+    )
+    def test_rms_norm_out_rejects_bad_output_dtype_args(self):
+        ops = torch.ops.zentorch
+        eps = 1e-6
+        bf16 = self.data.rms_input
+        weight = self.data.rms_weight
+        rows = self.data.batch_size
+        cases = {
+            "output_dtype must be the input dtype or int8": lambda: (
+                ops.zentorch_rms_norm.out(
+                    bf16,
+                    weight,
+                    eps,
+                    output_dtype=torch.float16,
+                    out=bf16.clone(),
+                )
+            ),
+            "scales is only used when output_dtype is int8": lambda: (
+                ops.zentorch_rms_norm.out(
+                    bf16, weight, eps, out=bf16.clone(), scales=torch.empty(rows)
+                )
+            ),
+        }
+        for message, call in cases.items():
+            with self.subTest(case=message), self.assertRaisesRegex(
+                RuntimeError, message
             ):
                 call()
 

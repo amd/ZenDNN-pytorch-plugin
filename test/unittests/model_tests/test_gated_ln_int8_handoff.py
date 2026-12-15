@@ -26,9 +26,11 @@ from torch._inductor import config as inductor_config
 sys.path.append(str(Path(__file__).parent.parent))
 from unittest_utils import (  # noqa: E402
     Zentorch_TestCase,
+    _clear_weight_cache,
     counters,
     freeze_opt,
     has_zentorch,
+    quantize_weight_per_group,
     reset_dynamo,
     run_tests,
     zentorch,
@@ -87,6 +89,28 @@ class _GatedLnQlinear(nn.Module):
         if self.keep_activation:
             return projected, activation
         return projected
+
+
+class _GatedLnDa8w4(nn.Module):
+    """The gated layer norm read by a DA8W4 linear: int8 [N, K/2] with one
+    quantization group, so its scales are per channel like DA8W8's."""
+
+    def __init__(self, dim, out_features):
+        super().__init__()
+        self.norm_weight = nn.Parameter(torch.ones(dim, dtype=torch.bfloat16))
+        self.norm_bias = nn.Parameter(torch.zeros(dim, dtype=torch.bfloat16))
+        q, scales = quantize_weight_per_group(
+            torch.randn(out_features, dim * 3), group_size=dim * 3
+        )
+        packed = torch.ops.zentorch.zentorch_woq_repack_weight(q).view(torch.int8)
+        self.register_buffer("weight", packed)
+        self.register_buffer("weight_scales", scales)
+
+    def forward(self, x, gate):
+        activation = _norm(x, gate, self.norm_weight, self.norm_bias)
+        return torch.ops.zentorch.zentorch_dynamic_qlinear(
+            activation, self.weight, self.weight_scales
+        )
 
 
 def _inductor_reference(model, inputs):
@@ -209,6 +233,18 @@ class Test_Gated_Ln_Int8_Handoff(Zentorch_TestCase):
             atol=1e-2,
             rtol=1e-2,
         )
+
+    @parameterized.expand(freeze_opt)
+    @torch.inference_mode()
+    def test_compile_leaves_a_one_group_da8w4_reader(self, freeze_opt):
+        _clear_weight_cache()
+        torch.manual_seed(3)
+        model = _GatedLnDa8w4(16, 64).eval()
+        x, gate = self._inputs(torch.bfloat16)
+        reference = model(x, gate)
+        output = _compile(model, (x, gate), freeze_opt)
+        self.assertEqual(counters["zentorch"]["gated_ln_int8_handoff"], 0)
+        torch.testing.assert_close(output, reference, atol=0, rtol=0)
 
 
 if __name__ == "__main__":
