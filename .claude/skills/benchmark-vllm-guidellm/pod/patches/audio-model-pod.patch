@@ -1,0 +1,71 @@
+diff --git a/automation/test-execution/ansible/roles/benchmark_guidellm_audio/tasks/main.yml b/automation/test-execution/ansible/roles/benchmark_guidellm_audio/tasks/main.yml
+index 1c47fb4..509f5d6 100644
+--- a/automation/test-execution/ansible/roles/benchmark_guidellm_audio/tasks/main.yml
++++ b/automation/test-execution/ansible/roles/benchmark_guidellm_audio/tasks/main.yml
+@@ -242,7 +242,36 @@
+     path: "{{ bench_config.cache_dir | default('/tmp') }}/guidellm-hf-cache"
+     state: directory
+     mode: "0777"
+-    recurse: true
++    # Only this directory has to be writable. Files below it can belong to the
++    # container's mapped user, and chmod'ing those on NFS fails with EPERM.
++    recurse: false
++  when: use_guidellm_container | bool
++
++# Same thread-pool sizing as the LLM GuideLLM role: under 8 CPUs the image's
++# Python 3.13 gives asyncio 5 threads and GuideLLM hangs before its first request.
++- name: Build GuideLLM audio container environment
++  ansible.builtin.set_fact:
++    guidellm_audio_env: >-
++      {{ {'HF_TOKEN': hf_token | default(''),
++          'HF_HUB_DISABLE_XET': '1',
++          'HF_HUB_DOWNLOAD_TIMEOUT': hf_hub_download_timeout | default('120') | string}
++         | combine({'PYTHON_CPU_COUNT': '8'}
++                   if ((guidellm_cfg.cpuset_cpus | default('', true) | string) not in ['', 'None']
++                       and (guidellm_cpu_total | int) < 8)
++                   else {}) }}
++  no_log: true
++  vars:
++    guidellm_cpu_total: >-
++      {%- set n = namespace(cpus=0) -%}
++      {%- for part in (guidellm_cfg.cpuset_cpus | string).split(',') -%}
++      {%- set r = part.strip().split('-') -%}
++      {%- if r | length == 2 -%}
++      {%- set n.cpus = n.cpus + (r[1] | int) - (r[0] | int) + 1 -%}
++      {%- elif r[0] | length > 0 -%}
++      {%- set n.cpus = n.cpus + 1 -%}
++      {%- endif -%}
++      {%- endfor -%}
++      {{ n.cpus }}
+   when: use_guidellm_container | bool
+ 
+ - name: Start GuideLLM benchmark container
+@@ -257,19 +286,19 @@
+     # ("cannot setuid to unmapped uid"). Run as 0:0 to match the LLM guidellm role.
+     user: "0:0"
+     network: host
+-    cpuset_cpus: "{{ omit if ansible_facts['system'] == 'Darwin' else guidellm_cfg.cpuset_cpus }}"
+-    cpuset_mems: "{{ omit if ansible_facts['system'] == 'Darwin' else guidellm_cfg.cpuset_mems }}"
++    cpuset_cpus: "{{ omit if (ansible_facts['system'] == 'Darwin' or (guidellm_no_cgroup_limits | default(false) | bool)) else guidellm_cfg.cpuset_cpus }}"
++    cpuset_mems: "{{ omit if (ansible_facts['system'] == 'Darwin' or (guidellm_no_cgroup_limits | default(false) | bool)) else guidellm_cfg.cpuset_mems }}"
++    # Without cgroup limits the cpuset above is omitted, so pin the load
++    # generator to guidellm_cpus by CPU affinity (the image ships taskset).
++    entrypoint: "{{ (['taskset', '-c', guidellm_cpus | string, '/opt/app-root/bin/guidellm'] | to_json) if ((guidellm_no_cgroup_limits | default(false) | bool) and (guidellm_cpus | default('', true) | string) not in ['', 'None']) else omit }}"
+     volumes:
+       - "{{ stage_results_path }}:/results:z"
+       - "{{ bench_config.cache_dir | default('/tmp') }}/guidellm-hf-cache:/home/guidellm/.cache/huggingface:z"
+-    env:
+-      HF_TOKEN: "{{ hf_token | default('') }}"
+-      HF_HUB_DISABLE_XET: "1"
+-      HF_HUB_DOWNLOAD_TIMEOUT: "{{ hf_hub_download_timeout | default('120') }}"
++    env: "{{ guidellm_audio_env }}"
+     command: "{{ guidellm_cmd_args }}"
+-    log_driver: journald
+-    log_opt:
+-      tag: "guidellm-audio-{{ stage.name | replace(' ', '-') }}"
++    # journald needs a systemd journal, which containers and dev pods lack, and
++    # "podman logs" below then returns nothing.
++    log_driver: k8s-file
+   register: guidellm_container
+   when: use_guidellm_container | bool
+   no_log: true

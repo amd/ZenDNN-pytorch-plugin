@@ -45,6 +45,10 @@ script flag, example CPU layouts and the full troubleshooting list.
 [RECOMMENDED_SETTINGS.md](RECOMMENDED_SETTINGS.md) holds the recommended
 settings: common ones, per model category for performance and accuracy runs,
 and this skill's GuideLLM harness settings. This file is the agent workflow.
+On a Kubernetes dev pod, also follow [pod/README.md](pod/README.md): it adds
+the pod's core layout, core checks and CPU-affinity pinning to this workflow.
+Run there through `pod/run-on-pod.sh`, which first checks the pod with
+[pod/podman-pod-setup](pod/podman-pod-setup/SKILL.md) and sets it up if needed.
 
 ## Sections
 - [Setup (one time)](#setup-one-time)
@@ -928,4 +932,11 @@ several sweeps can be concatenated and plotted against instance count.
     embedding.patch                # -w embedding: offline tokenizer, root gating, realpath
     audio-model.patch              # -w audio: dataset cache dir, HF download settings
     vision.patch                   # -w vision: per-workload --data specs + column mapper, vision workloads
+  pod/                             # Kubernetes dev pods only
+    README.md                      # setup, run and pinning checks on a pod
+    run-on-pod.sh                  # checks/sets up the pod (podman-pod-setup), patches, runs run_sweep.sh
+    podman-pod-setup/              # pod-only skill: checks and sets up rootless podman on the pod
+    setup-pod.sh                   # applies, checks or reverts the pod patches
+    pod-core-layout.sh             # the pod's cores, memory node and cgroup rights
+    patches/                       # scripts-pod, vllm-cpu-perf-eval-pod, audio-model-pod
 ```

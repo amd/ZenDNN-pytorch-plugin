@@ -1,0 +1,50 @@
+diff --git a/automation/test-execution/ansible/roles/benchmark_guidellm/tasks/main.yml b/automation/test-execution/ansible/roles/benchmark_guidellm/tasks/main.yml
+index 1a7d52f..0865a7e 100644
+--- a/automation/test-execution/ansible/roles/benchmark_guidellm/tasks/main.yml
++++ b/automation/test-execution/ansible/roles/benchmark_guidellm/tasks/main.yml
+@@ -511,6 +511,35 @@
+     - use_guidellm_container | bool
+     - guidellm_semver is version('0.7', '>=')
+ 
++# The image's Python 3.13 sizes asyncio's default thread pool from the CPUs the
++# process may use: min(32, cpus + 4). GuideLLM parks several of those threads
++# per process on its events, messaging loops and startup barrier; with the 5 it
++# gets on one CPU the barrier never fills and the benchmark hangs before its
++# first request. PYTHON_CPU_COUNT=8 gives the 12-thread pool it has on 8 CPUs
++# without changing the pinning.
++- name: "v0.7.x: Size Python's thread pool for a GuideLLM CPU set under 8 CPUs"
++  ansible.builtin.set_fact:
++    guidellm_env: "{{ guidellm_env | combine({'PYTHON_CPU_COUNT': '8'}) }}"
++  no_log: true
++  vars:
++    guidellm_cpu_total: >-
++      {%- set n = namespace(cpus=0) -%}
++      {%- for part in (guidellm_cfg.cpuset_cpus | string).split(',') -%}
++      {%- set r = part.strip().split('-') -%}
++      {%- if r | length == 2 -%}
++      {%- set n.cpus = n.cpus + (r[1] | int) - (r[0] | int) + 1 -%}
++      {%- elif r[0] | length > 0 -%}
++      {%- set n.cpus = n.cpus + 1 -%}
++      {%- endif -%}
++      {%- endfor -%}
++      {{ n.cpus }}
++  when:
++    - use_guidellm_container | bool
++    - guidellm_semver is version('0.7', '>=')
++    # No CPU set ('' or None, e.g. GUIDELLM_CPUS unset) means no pinning.
++    - (guidellm_cfg.cpuset_cpus | default('', true) | string) not in ['', 'None']
++    - (guidellm_cpu_total | int) < 8
++
+ # A stale container of this name (left by an earlier aborted workload) makes
+ # podman reuse or clash with it. The name has no run-id, so it recurs across
+ # models and workloads.
+@@ -541,6 +570,9 @@
+         network: host
+         cpuset_cpus: "{{ omit if (ansible_facts['system'] == 'Darwin' or (guidellm_no_cgroup_limits | default(false) | bool)) else guidellm_cfg.cpuset_cpus }}"
+         cpuset_mems: "{{ omit if (ansible_facts['system'] == 'Darwin' or (guidellm_no_cgroup_limits | default(false) | bool)) else guidellm_cfg.cpuset_mems }}"
++        # Without cgroup limits the cpuset above is omitted, so pin the load
++        # generator to guidellm_cpus by CPU affinity (the image ships taskset).
++        entrypoint: "{{ (['taskset', '-c', guidellm_cpus | string, '/opt/app-root/bin/guidellm'] | to_json) if ((guidellm_no_cgroup_limits | default(false) | bool) and (guidellm_cpus | default('', true) | string) not in ['', 'None']) else omit }}"
+         volumes: "{{ guidellm_volumes }}"
+         env: "{{ guidellm_env | combine(guidellm_hf_env) }}"
+         command: "{{ guidellm_v7_args }}"

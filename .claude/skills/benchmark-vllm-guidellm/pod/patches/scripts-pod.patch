@@ -1,0 +1,767 @@
+diff --git a/scripts/generate-config.sh b/scripts/generate-config.sh
+index b3b6ae54..67b89ee7 100755
+--- a/scripts/generate-config.sh
++++ b/scripts/generate-config.sh
+@@ -230,7 +230,9 @@ Options:
+   --native                    Use native backend: skip zentorch-specific env
+                               vars (same as BACKEND=native)
+   --zentorch                  Use zentorch backend (default; BACKEND=zentorch)
+-  --no-limits                 Skip cpuset/mem_limit/shm_size (for rootless/LSF environments)
++  --no-limits                 Skip cpuset/mem_limit and vLLM's cap_add SYS_NICE /
++                              seccomp=unconfined (for rootless/LSF environments);
++                              CPUs are pinned by affinity (taskset) instead
+   --no-mem-limit              Drop mem_limit only; keep cpuset/shm_size/cap_add/security_opt
+   --profile                   Enable torch profiler: set VLLM_TORCH_PROFILER_DIR
+                               per instance (enables /start_profile,/stop_profile)
+@@ -326,6 +328,39 @@ fi
+ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ OUTPUT_DIR="$SCRIPT_DIR/$OUTPUT_DIR"
+ 
++# On a Kubernetes pod every core this stack pins must be the pod's. Under
++# --no-limits a core outside it fails the taskset entrypoint; as a cgroup cpuset
++# on a pod without delegation podman drops it and vLLM spreads over the whole
++# pod. Refuse to generate either way.
++if [[ -r "$SCRIPT_DIR/../pod/pod-core-layout.sh" ]]; then
++    # shellcheck source=../pod/pod-core-layout.sh
++    source "$SCRIPT_DIR/../pod/pod-core-layout.sh"
++    if pod_on_kubernetes && pod_list=$(pod_cpus 2>/dev/null); then
++        if ! [[ "$VLLM_START_CORE" =~ ^[0-9]+$ && "$CORES_PER_INSTANCE" =~ ^[0-9]+$ ]]; then
++            echo "ERROR: VLLM_START_CORE='$VLLM_START_CORE' and CORES_PER_INSTANCE='$CORES_PER_INSTANCE' must be whole numbers." >&2
++            exit 1
++        fi
++        pod_bad=()
++        vllm_cores="$VLLM_START_CORE-$(( VLLM_START_CORE + NUM_INSTANCES * CORES_PER_INSTANCE - 1 ))"
++        outside=$(cpulist_op minus "$vllm_cores" "$pod_list" || echo "$vllm_cores")
++        [[ -n "$outside" ]] && pod_bad+=("vLLM cores $vllm_cores ($NUM_INSTANCES x $CORES_PER_INSTANCE from core $VLLM_START_CORE) include $outside")
++        outside=$(cpulist_op minus "$NGINX_CORES" "$pod_list" || echo "$NGINX_CORES")
++        [[ -n "$outside" ]] && pod_bad+=("NGINX_CORES=$NGINX_CORES includes $outside")
++        if $LMCACHE_SERVER; then
++            outside=$(cpulist_op minus "$LMCACHE_SERVER_CORES" "$pod_list" || echo "$LMCACHE_SERVER_CORES")
++            [[ -n "$outside" ]] && pod_bad+=("LMCACHE_SERVER_CORES=$LMCACHE_SERVER_CORES includes $outside")
++        fi
++        if (( ${#pod_bad[@]} > 0 )); then
++            for b in "${pod_bad[@]}"; do
++                echo "ERROR: $b, which are not this pod's (pod cores: $pod_list)." >&2
++            done
++            echo "       run_sweep.sh --pod lays the cores out from the pod; or set VLLM_START_CORE," >&2
++            echo "       CORES_PER_INSTANCE and NGINX_CORES to cores inside it." >&2
++            exit 1
++        fi
++    fi
++fi
++
+ # Resolve HF_CACHE_DIR to an absolute path and ensure it exists so podman
+ # doesn't auto-create it as root-owned on first mount.
+ mkdir -p "$HF_CACHE_DIR"
+@@ -605,6 +640,9 @@ if $DRY_RUN; then
+         echo "  vllm-$i: cores $start-$end, mems ${CPUSET_MEMS:-<unset>}, OMP bind $OMP_BIND_DESC"
+     done
+     echo "  nginx:  cores $NGINX_CORES"
++    if $NO_LIMITS; then
++        echo "  (--no-limits: cores pinned by CPU affinity, not cgroups; memory not pinned)"
++    fi
+     exit 0
+ fi
+ 
+@@ -852,13 +890,18 @@ EOF
+ EOF
+         fi
+         cat >> "$COMPOSE" <<EOF
+-    shm_size: $SHM_SIZE
+     cap_add:
+       - SYS_NICE
+     security_opt:
+       - seccomp=unconfined
+ EOF
++    else
++        # No cgroup cpuset: the entrypoint pins by affinity, start.sh verifies.
++        printf '    x-cpu-affinity: "%s"\n' "$start-$end" >> "$COMPOSE"
+     fi
++    # shm_size is a tmpfs mount, not a cgroup limit, so --no-limits keeps it:
++    # vLLM's shared-memory message queue needs more than podman's 64 MB default.
++    printf '    shm_size: %s\n' "$SHM_SIZE" >> "$COMPOSE"
+ 
+     cat >> "$COMPOSE" <<EOF
+     environment:
+@@ -931,8 +974,13 @@ EOF
+ 
+     emit_lmcache_volume
+ 
++    printf '    entrypoint:\n' >> "$COMPOSE"
++    # Without a cgroup cpuset, taskset confines the entrypoint shell, and so
++    # every vLLM process and thread, to the instance's cores from the start.
++    if $NO_LIMITS; then
++        printf '      - taskset\n      - -c\n      - "%s"\n' "$start-$end" >> "$COMPOSE"
++    fi
+     cat >> "$COMPOSE" <<EOF
+-    entrypoint:
+       - bash
+       - -c
+       - '${SET_ENV_VAR_BEFORE_VLLM_SERVE} ${OMP_BIND_EXPORTS} echo "=== VLLM_CPU_OMP_THREADS_BIND=\$\$VLLM_CPU_OMP_THREADS_BIND ===" && { [ -f /profiler-patch.sh ] && bash /profiler-patch.sh || true; } && echo "=== pip list (\$\$HOSTNAME) ===" && { command -v pip >/dev/null 2>&1 && pip list || python -m pip list 2>/dev/null || echo "(pip unavailable)"; } && echo "=== launching: vllm serve \$\$@ ===" && exec ${VLLM_SERVE_WRAPPER:+$VLLM_SERVE_WRAPPER }vllm serve "\$\$@"'
+@@ -1034,10 +1082,21 @@ EOF
+         if ! $NO_MEM_LIMIT; then
+             printf '    mem_limit: %sg\n' "${lmc_mem}" >> "$COMPOSE"
+         fi
+-        [[ "$LMCACHE_SHM" != "true" ]] && printf '    shm_size: %s\n' "$SHM_SIZE" >> "$COMPOSE"
++    else
++        printf '    x-cpu-affinity: "%s"\n' "$LMCACHE_SERVER_CORES" >> "$COMPOSE"
++    fi
++    # Pickle mode's own /dev/shm is a tmpfs mount, not a cgroup limit, so
++    # --no-limits keeps it, as for vLLM.
++    if [[ "$LMCACHE_SHM" != "true" ]]; then
++        printf '    shm_size: %s\n' "$SHM_SIZE" >> "$COMPOSE"
++    fi
++    printf '    entrypoint:\n' >> "$COMPOSE"
++    # Without a cgroup cpuset, taskset pins the server from the start; it runs
++    # the vLLM image, which ships taskset.
++    if $NO_LIMITS; then
++        printf '      - taskset\n      - -c\n      - "%s"\n' "$LMCACHE_SERVER_CORES" >> "$COMPOSE"
+     fi
+     cat >> "$COMPOSE" <<EOF
+-    entrypoint:
+       - lmcache
+       - server
+       - --host
+@@ -1092,6 +1151,9 @@ EOF
+     cpuset: "$NGINX_CORES"
+     mem_limit: $NGINX_MEM_LIMIT
+ EOF
++    else
++        # nginx:alpine ships no taskset; start.sh pins its processes instead.
++        printf '    x-cpu-affinity: "%s"\n' "$NGINX_CORES" >> "$COMPOSE"
+     fi
+ 
+     # Bridge mode publishes NGINX_PORT:80; host mode binds NGINX_PORT directly
+@@ -1163,3 +1225,6 @@ for i in $(seq 1 "$NUM_INSTANCES"); do
+     echo "  vllm-$i: cores $start-$end, OMP bind $OMP_BIND_DESC"
+ done
+ echo "  nginx:  cores $NGINX_CORES"
++if $NO_LIMITS; then
++    echo "  (--no-limits: cores pinned by CPU affinity, not cgroups; memory not pinned)"
++fi
+diff --git a/scripts/run_sweep.sh b/scripts/run_sweep.sh
+index 206ebd9e..03ef4bb4 100755
+--- a/scripts/run_sweep.sh
++++ b/scripts/run_sweep.sh
+@@ -34,6 +34,8 @@ CLI_VARIANT=""
+ CLI_PROFILE=false
+ CLI_WORKLOADS=()
+ CLI_DTYPE=""
++CLI_POD=""
++ORIG_ARGS=("$@")
+ while [[ $# -gt 0 ]]; do
+     case "$1" in
+         --dry-run|-n)
+@@ -42,6 +44,8 @@ while [[ $# -gt 0 ]]; do
+             CLI_LMCACHE=true; shift ;;
+         --no-limits)
+             CLI_NO_LIMITS=true; shift ;;
++        --pod)
++            CLI_POD="$2"; shift 2 ;;
+         --native)
+             CLI_VARIANT="native"; shift ;;
+         --zentorch)
+@@ -117,16 +121,25 @@ Options:
+   -d, --dtype TYPE       dtype forwarded to "vllm serve --dtype". Defaults to
+                          bfloat16; use "half" for fp16 (or float32/auto). Also
+                          settable via the DTYPE env var; set DTYPE="" to omit.
+-  --no-limits            Skip cpuset/mem_limit/shm_size entirely (forwarded to
++  --no-limits            Skip the cgroup limits cpuset/mem_limit (forwarded to
+                          start.sh). Required on rootless hosts where the cpuset
+                          cgroup controller is not delegated (containers fail to
+                          start with 'cpuset.cpus: no such file or directory').
++                         CPUs are then pinned by affinity (taskset): vLLM, NGINX
++                         and, with GUIDELLM_CPUS set, GuideLLM. Applied
++                         automatically on a Kubernetes pod that cannot apply
++                         cgroup limits (see Kubernetes pods below).
+   --lmcache              Build the LMCache image (local checkout, NO_GPU_EXT)
+                          and run a shared lmcache server wired to every
+                          instance via the MP connector (forwarded to start.sh).
+                          Zero-copy SHM transport; LMCACHE_PICKLE=1 selects the
+                          ZMQ/pickle transport. LMCACHE_SRC overrides the
+                          checkout path.
++  --pod POD              Single-pod run: vLLM, NGINX and GuideLLM all on POD,
++                         with the cores laid out from POD's own cpuset (see
++                         Kubernetes pods below). Run the script inside POD; it
++                         stops with the exact kubectl command when this host
++                         is not POD.
+   --dry-run, -n          Validate paths/config and print every command that
+                          would run, without starting containers, calling
+                          ansible, or touching sudo. Safe with HF_TOKEN unset.
+@@ -152,6 +165,34 @@ Benchmarking window:
+   the result layout matches a single-window run. The per-rate files
+   (benchmarks-<rate>.json, ...) are kept alongside. Needs guidellm v0.7+.
+ 
++Kubernetes pods:
++  On a Kubernetes pod ("pod mode") the cores come from the cpuset the pod was
++  granted (the same numbers 'pod-info' prints), so nothing has to be edited
++  when you land on a different pod. Each core setting you leave unset is
++  derived: guidellm gets the pod's first core, nginx the second, and vLLM the
++  rest split across -N instances, with 1 core of each kept free of OpenMP
++  (VLLM_RESERVED_CPUS_PER_INSTANCE). GUIDELLM_NUMA_NODE is set to the pod's own
++  node. Anything you set yourself is kept, and AUTO_CORES=false keeps every
++  setting as given. A derived role starts after the ones you set, so
++  GUIDELLM_CPUS=128-131 alone gives nginx 132 and vLLM 133 onwards. The
++  -w embedding client gets guidellm's core and node, and with --lmcache the
++  LMCache server shares nginx's core unless LMCACHE_SERVER_CORES is set.
++
++  Every core setting, derived or yours, is then checked against the pod: a
++  core the pod does not own, two roles sharing a core, or a NUMA node other
++  than the pod's fails the pre-flight before anything starts. Without that
++  check a wrong core either fails late (taskset: Invalid argument) or, as a
++  podman cpuset, is dropped without a warning.
++
++  The dev pods cannot apply cgroup CPU limits for a rootless user (no cgroup
++  delegation; podman ignores --cpuset-cpus there without an error), so on such
++  a pod --no-limits is switched on for you and everything is pinned by CPU
++  affinity. The script also pins itself to the guidellm and nginx cores, so
++  podman's helper processes stay off vLLM's cores.
++
++  None of this applies off Kubernetes (a login VM, a bare-metal host): the
++  built-in defaults or your own settings stand.
++
+ Context window:
+   vLLM starts once per model and serves every -w workload from that one stack,
+   so --max-model-len must cover the largest of them. It defaults to the biggest
+@@ -226,6 +267,37 @@ done
+ # --quant marks a quantized run (llm-compressor format, no image change).
+ QUANT="$CLI_QUANT"
+ 
++# Pod detection, core lists and cgroup checks from this skill's pod/ folder,
++# used by section 5b.
++POD_HELPER="$(cd "$(dirname "$0")/.." && pwd)/pod/pod-core-layout.sh"
++if [[ -r "$POD_HELPER" ]]; then
++    # shellcheck source=../pod/pod-core-layout.sh
++    source "$POD_HELPER"
++fi
++
++# --pod: vLLM, NGINX and GuideLLM all on one pod. The layout and its checks
++# read the pod this script runs in, so the script has to run inside POD itself.
++if [[ -n "$CLI_POD" ]]; then
++    if ! declare -F pod_on_kubernetes >/dev/null; then
++        echo "ERROR: --pod needs $POD_HELPER, which is missing." >&2
++        exit 1
++    fi
++    _this_host=$(hostname 2>/dev/null || uname -n)
++    if ! pod_on_kubernetes || [[ "$_this_host" != "$CLI_POD" ]]; then
++        if pod_on_kubernetes; then
++            echo "ERROR: --pod $CLI_POD, but this script is running on pod $_this_host." >&2
++        else
++            echo "ERROR: --pod $CLI_POD, but this host ($_this_host) is not a Kubernetes pod." >&2
++        fi
++        printf -v _args ' %q' "${ORIG_ARGS[@]}"
++        echo "       The cores are read from the pod the script runs in. Run it inside" >&2
++        echo "       $CLI_POD (pod/README.md shows how to keep a long sweep running):" >&2
++        echo "         kubectl exec -it $CLI_POD -n ${K8S_NAMESPACE:-zendnn} -- runas $(whoami) \\" >&2
++        echo "           bash -lc 'cd $(cd "$(dirname "$0")" && pwd) && ./run_sweep.sh$_args'" >&2
++        exit 1
++    fi
++fi
++
+ # ----------------------------------------------------------------------------
+ # 1. MODELS TO SWEEP  --  fill in your 20 models here
+ # ----------------------------------------------------------------------------
+@@ -525,7 +597,9 @@ EMBEDDING_BASELINE_MAX_CONCURRENCY="${EMBEDDING_BASELINE_MAX_CONCURRENCY:-196}"
+ # (1-15) and VLLM_START_CORE (32); an unpinned client would otherwise float onto
+ # the vLLM cores and understate throughput. NUMA is left unset (all nodes) on
+ # purpose -- binding the client to node 0 is what OOM-killed GuideLLM's workers,
+-# see the GUIDELLM_NUMA_NODE note below.
++# see the GUIDELLM_NUMA_NODE note below. On a pod, section 5b replaces both
++# unless they were set on purpose.
++EMBEDDING_BENCH_CPUS_EXPLICIT="${EMBEDDING_BENCH_CPUS:+set}"
+ EMBEDDING_BENCH_CPUS="${EMBEDDING_BENCH_CPUS:-16-31}"
+ EMBEDDING_BENCH_NUMA="${EMBEDDING_BENCH_NUMA:-}"
+ 
+@@ -802,6 +876,14 @@ MODELS_DIR="${CLI_MODELS_DIR:-${MODELS_DIR:-}}"
+ # ----------------------------------------------------------------------------
+ # 4. STACK / CPU LAYOUT  (passed to start.sh --regenerate)
+ # ----------------------------------------------------------------------------
++# Remember which core knobs the caller chose, before the defaults below land.
++# The pod layout in section 5b fills in only what was left unspecified, so an
++# explicit value always wins over anything derived.
++NGINX_CORES_EXPLICIT="${NGINX_CORES+set}"
++CORES_PER_INSTANCE_EXPLICIT="${CORES_PER_INSTANCE+set}"
++VLLM_START_CORE_EXPLICIT="${VLLM_START_CORE+set}"
++VLLM_RESERVED_EXPLICIT="${VLLM_RESERVED_CPUS_PER_INSTANCE+set}"
++
+ export NUM_INSTANCES
+ export CORES_PER_INSTANCE="${CORES_PER_INSTANCE:-32}"
+ export VLLM_START_CORE="${VLLM_START_CORE:-32}"
+@@ -862,6 +944,185 @@ export DUT_HOSTNAME="${DUT_HOSTNAME:-localhost}"
+ export ANSIBLE_SSH_USER="${ANSIBLE_SSH_USER:-$(whoami)}"
+ export ANSIBLE_SSH_KEY="${ANSIBLE_SSH_KEY:-$HOME/.ssh/id_rsa}"
+ 
++# ----------------------------------------------------------------------------
++# 5b. POD MODE: CORE LAYOUT, CORE CHECKS AND PINNING
++# ----------------------------------------------------------------------------
++# Every NUMA dev pod owns a different block of cores (pod-1 32-63 on NUMA 1,
++# pod-4 128-159 on NUMA 4, ...), and every core this sweep pins must be in that
++# block: one outside it either fails late (taskset: Invalid argument) or, as a
++# podman cpuset, is dropped without a warning. So on a Kubernetes pod:
++#   - each core setting left unset is derived from the pod's own cores,
++#   - every core setting, derived or given, is checked against the pod and the
++#     other roles, and the pre-flight stops on any problem,
++#   - pinning switches to CPU affinity (--no-limits) when the pod cannot apply
++#     cgroup limits, which is the case on the dev pods.
++# Off Kubernetes none of this applies. AUTO_CORES=false derives nothing; the
++# checks still run.
++AUTO_CORES="${AUTO_CORES:-true}"
++POD_MODE=false
++POD_HOST=""
++POD_CPUS=""
++POD_MEMS=""
++POD_VLLM_CORES=""
++POD_NO_LIMITS_AUTO=false
++POD_LAUNCHER_CPUS=""
++POD_ERRORS=()
++POD_WARNINGS=()
++declare -A POD_DERIVED=()
++
++if declare -F pod_on_kubernetes >/dev/null && pod_on_kubernetes; then
++    POD_MODE=true
++    POD_HOST=$(hostname 2>/dev/null || uname -n)
++    POD_CPUS=$(pod_cpus || true)
++    POD_MEMS=$(pod_mems || true)
++fi
++
++# Records a problem when list $2 (shown as $1) has entries outside $3, the
++# pod's $4 ("cores" or "memory nodes").
++pod_check_inside() {
++    local label="$1" list="$2" allowed="$3" what="$4" out rc=0
++    out=$(cpulist_op minus "$list" "$allowed") || rc=$?
++    if (( rc != 0 )); then
++        POD_ERRORS+=("$label is not a valid list (e.g. 128 or 130-159)")
++    elif [[ -n "$out" ]]; then
++        POD_ERRORS+=("$label: $out not on this pod (the pod's $what: $allowed)")
++    fi
++}
++# Records a problem when lists $2 and $4 (named $1 and $3) share a core.
++pod_check_apart() {
++    local out
++    out=$(cpulist_op and "$2" "$4" 2>/dev/null) || return 0
++    if [[ -n "$out" ]]; then
++        POD_ERRORS+=("$1 ($2) and $3 ($4) share core(s) $out")
++    fi
++}
++
++if $POD_MODE; then
++    if [[ "$AUTO_CORES" == "true" ]] && pod_is_numa_pinned; then
++        _pod_lo=$(pod_range_lo "$POD_CPUS")
++        _pod_hi=$(pod_range_hi "$POD_CPUS")
++        # One core each covers guidellm and nginx; vLLM gets the rest. A role
++        # left unset starts after the ones before it, so GUIDELLM_CPUS=128-131
++        # moves nginx to 132 and vLLM to 133.
++        if [[ -z "$GUIDELLM_CPUS" ]]; then
++            GUIDELLM_CPUS="$_pod_lo"
++            POD_DERIVED[guidellm]=1
++        fi
++        _pod_next=$(cpulist_after "$_pod_lo" "$GUIDELLM_CPUS")
++        if [[ -z "$NGINX_CORES_EXPLICIT" ]]; then
++            export NGINX_CORES="$_pod_next"
++            POD_DERIVED[nginx]=1
++        fi
++        _pod_next=$(cpulist_after "$_pod_next" "$NGINX_CORES")
++        # The LMCache server shares nginx's core unless it is given its own.
++        if [[ "$CLI_LMCACHE" == "true" ]]; then
++            _pod_next=$(cpulist_after "$_pod_next" "${LMCACHE_SERVER_CORES:-}")
++        fi
++        # Without this the guidellm role binds the client's memory to NUMA 0,
++        # which is not this pod's node: every allocation would be remote, and
++        # on a busy node 0 the worker processes get OOM-killed at startup.
++        if [[ -z "$GUIDELLM_NUMA_NODE" ]]; then
++            GUIDELLM_NUMA_NODE=$(pod_numa_node)
++            POD_DERIVED[numa]=1
++        fi
++        # -w embedding's client, 'vllm bench serve', takes guidellm's place.
++        if [[ -z "$EMBEDDING_BENCH_CPUS_EXPLICIT" ]]; then
++            EMBEDDING_BENCH_CPUS="$GUIDELLM_CPUS"
++            POD_DERIVED[embedding]=1
++        fi
++        if [[ -z "$EMBEDDING_BENCH_NUMA" ]]; then
++            EMBEDDING_BENCH_NUMA="$GUIDELLM_NUMA_NODE"
++            POD_DERIVED[embedding_numa]=1
++        fi
++        # The bare-metal defaults from section 4 point at another pod's cores;
++        # replace them unless they were set on purpose.
++        if [[ -z "$VLLM_START_CORE_EXPLICIT" ]]; then
++            export VLLM_START_CORE="$_pod_next"
++            POD_DERIVED[vllm]=1
++        fi
++        if [[ -z "$CORES_PER_INSTANCE_EXPLICIT" && "$VLLM_START_CORE" =~ ^[0-9]+$ ]]; then
++            export CORES_PER_INSTANCE=$(( (_pod_hi - VLLM_START_CORE + 1) / NUM_INSTANCES ))
++            POD_DERIVED[vllm]=1
++        fi
++        # Keeps one core of each instance free of OpenMP workers for vLLM's
++        # API server and engine core.
++        if [[ -z "$VLLM_RESERVED_EXPLICIT" ]]; then
++            export VLLM_RESERVED_CPUS_PER_INSTANCE=1
++            POD_DERIVED[reserved]=1
++        fi
++    elif [[ "$AUTO_CORES" == "true" ]]; then
++        POD_WARNINGS+=("pod cores '$POD_CPUS' (memory '$POD_MEMS') are not one block on one NUMA node, so nothing is derived; your settings and the defaults are only checked")
++    fi
++
++    if [[ -z "$POD_CPUS" ]]; then
++        POD_ERRORS+=("cannot read this pod's cores (neither its cgroup nor /proc/self/status)")
++    else
++        if [[ -n "$GUIDELLM_CPUS" ]]; then
++            pod_check_inside "GUIDELLM_CPUS=$GUIDELLM_CPUS" "$GUIDELLM_CPUS" "$POD_CPUS" cores
++            pod_check_apart GUIDELLM_CPUS "$GUIDELLM_CPUS" NGINX_CORES "$NGINX_CORES"
++        fi
++        pod_check_inside "NGINX_CORES=$NGINX_CORES" "$NGINX_CORES" "$POD_CPUS" cores
++        if $IS_EMBEDDING; then
++            pod_check_inside "EMBEDDING_BENCH_CPUS=$EMBEDDING_BENCH_CPUS" "$EMBEDDING_BENCH_CPUS" "$POD_CPUS" cores
++            pod_check_apart EMBEDDING_BENCH_CPUS "$EMBEDDING_BENCH_CPUS" NGINX_CORES "$NGINX_CORES"
++        fi
++        if [[ "$CLI_LMCACHE" == "true" && -n "${LMCACHE_SERVER_CORES:-}" ]]; then
++            pod_check_inside "LMCACHE_SERVER_CORES=$LMCACHE_SERVER_CORES" "$LMCACHE_SERVER_CORES" "$POD_CPUS" cores
++        fi
++        _reserved="${VLLM_RESERVED_CPUS_PER_INSTANCE:-0}"
++        if ! [[ "$VLLM_START_CORE" =~ ^[0-9]+$ && "$CORES_PER_INSTANCE" =~ ^[0-9]+$ ]]; then
++            POD_ERRORS+=("VLLM_START_CORE='$VLLM_START_CORE' and CORES_PER_INSTANCE='$CORES_PER_INSTANCE' must be whole numbers")
++        elif (( CORES_PER_INSTANCE < 1 )); then
++            POD_ERRORS+=("the pod's cores $POD_CPUS leave too few for $NUM_INSTANCES vLLM instance(s) next to guidellm and nginx; lower -N")
++        else
++            POD_VLLM_CORES="$VLLM_START_CORE-$(( VLLM_START_CORE + NUM_INSTANCES * CORES_PER_INSTANCE - 1 ))"
++            pod_check_inside "vLLM cores $POD_VLLM_CORES ($NUM_INSTANCES x $CORES_PER_INSTANCE from VLLM_START_CORE=$VLLM_START_CORE)" \
++                "$POD_VLLM_CORES" "$POD_CPUS" cores
++            if [[ -n "$GUIDELLM_CPUS" ]]; then
++                pod_check_apart GUIDELLM_CPUS "$GUIDELLM_CPUS" vLLM "$POD_VLLM_CORES"
++            fi
++            pod_check_apart NGINX_CORES "$NGINX_CORES" vLLM "$POD_VLLM_CORES"
++            if $IS_EMBEDDING; then
++                pod_check_apart EMBEDDING_BENCH_CPUS "$EMBEDDING_BENCH_CPUS" vLLM "$POD_VLLM_CORES"
++            fi
++            if [[ "$CLI_LMCACHE" == "true" && -n "${LMCACHE_SERVER_CORES:-}" ]]; then
++                pod_check_apart LMCACHE_SERVER_CORES "$LMCACHE_SERVER_CORES" vLLM "$POD_VLLM_CORES"
++            fi
++            if ! [[ "$_reserved" =~ ^[0-9]+$ ]] || (( _reserved >= CORES_PER_INSTANCE )); then
++                POD_ERRORS+=("VLLM_RESERVED_CPUS_PER_INSTANCE=$_reserved leaves none of the $CORES_PER_INSTANCE cores per instance for OpenMP")
++            fi
++        fi
++    fi
++    if [[ -n "$GUIDELLM_NUMA_NODE" && -n "$POD_MEMS" ]]; then
++        pod_check_inside "GUIDELLM_NUMA_NODE=$GUIDELLM_NUMA_NODE" "$GUIDELLM_NUMA_NODE" "$POD_MEMS" "memory nodes"
++    fi
++    if $IS_EMBEDDING && [[ -n "$EMBEDDING_BENCH_NUMA" && -n "$POD_MEMS" ]]; then
++        pod_check_inside "EMBEDDING_BENCH_NUMA=$EMBEDDING_BENCH_NUMA" "$EMBEDDING_BENCH_NUMA" "$POD_MEMS" "memory nodes"
++    fi
++
++    # podman exits 0 and drops --cpuset-cpus/--cpuset-mems when it may not
++    # create cgroups, so pin by CPU affinity instead.
++    if [[ "$CLI_NO_LIMITS" != "true" ]] && ! pod_cgroup_delegated; then
++        CLI_NO_LIMITS=true
++        POD_NO_LIMITS_AUTO=true
++    fi
++
++    # The launcher's children (podman, conmon, ansible) inherit its affinity;
++    # keep them on the guidellm and nginx cores rather than vLLM's.
++    if [[ "$CLI_NO_LIMITS" == "true" && -n "$GUIDELLM_CPUS" ]] && (( ${#POD_ERRORS[@]} == 0 )); then
++        POD_LAUNCHER_CPUS="$GUIDELLM_CPUS,$NGINX_CORES"
++        if ! $DRY_RUN && ! taskset -cp "$POD_LAUNCHER_CPUS" $$ >/dev/null 2>&1; then
++            POD_WARNINGS+=("could not pin this script to $POD_LAUNCHER_CPUS; podman's helpers may run on vLLM's cores")
++            POD_LAUNCHER_CPUS=""
++        fi
++    fi
++
++    # The embedding client has no affinity fallback, only a podman cpuset.
++    if $IS_EMBEDDING && [[ "$CLI_NO_LIMITS" == "true" ]]; then
++        POD_WARNINGS+=("-w embedding: 'vllm bench serve' is pinned only by a podman cpuset (EMBEDDING_BENCH_CPUS), which this pod ignores; it can run on any of the pod's cores, vLLM's included")
++    fi
++fi
++
+ # HF_TOKEN is only needed for gated models (e.g. Llama); public models and a
+ # pre-populated offline cache work without one. Prompt on a TTY, otherwise
+ # continue anonymously. Never fall back to a placeholder token: HuggingFace
+@@ -1354,8 +1615,9 @@ run_one() {
+         start_args+=(--no-limits)
+     fi
+ 
+-    # Without cgroup cpuset delegation (--no-limits) the GuideLLM container
+-    # cannot be cpuset-pinned, so pin the whole Ansible/GuideLLM process tree.
++    # Without cgroup cpuset delegation (--no-limits) nothing can be cpuset-pinned.
++    # Keep Ansible and the podman CLI it runs on the load-generator cores; the
++    # GuideLLM container itself starts under taskset (benchmark_guidellm role).
+     local ansible_prefix=()
+     if [[ "$CLI_NO_LIMITS" == "true" && -n "$GUIDELLM_CPUS" ]]; then
+         ansible_prefix=(taskset -c "$GUIDELLM_CPUS")
+@@ -1387,6 +1649,8 @@ run_one() {
+         -e "requested_cores=$CORES_PER_INSTANCE" \\
+         -e "vllm_port=$NGINX_PORT" \\
+         -e '{"vllm_endpoint":{"mode":"external","external":{"url":"http://localhost:$NGINX_PORT"}}}' \\
++        -e "guidellm_no_cgroup_limits=$CLI_NO_LIMITS" \\
++        ${GUIDELLM_CPUS:+-e \"guidellm_cpus=$GUIDELLM_CPUS\" }${GUIDELLM_NUMA_NODE:+-e \"guidellm_numa_node=$GUIDELLM_NUMA_NODE\" }\\
+         ${AUDIO_NUM_FILES:+-e \"audio_num_files=$AUDIO_NUM_FILES\" }-e "audio_p95_target=$AUDIO_P95_TARGET" \\
+         -e "vllm_audio_deps_bundled=true"
+ EOF
+@@ -1515,6 +1779,10 @@ EOF
+     if [[ -n "$AUDIO_NUM_FILES" ]]; then
+         audio_extra_args+=(-e "audio_num_files=$AUDIO_NUM_FILES")
+     fi
++    # The audio role pins GuideLLM from the same variables as the LLM role;
++    # without them it falls back to the inventory's 16-31 on node 0.
++    [[ -n "$GUIDELLM_CPUS" ]]      && audio_extra_args+=(-e "guidellm_cpus=$GUIDELLM_CPUS")
++    [[ -n "$GUIDELLM_NUMA_NODE" ]] && audio_extra_args+=(-e "guidellm_numa_node=$GUIDELLM_NUMA_NODE")
+ 
+     # Optional vllm-bench overrides (embedding path). num_prompts is only passed
+     # when EMBEDDING_NUM_PROMPTS is set; otherwise the repo default applies (an
+@@ -1585,6 +1853,7 @@ EOF
+                     -e "requested_cores=$CORES_PER_INSTANCE" \
+                     -e "vllm_port=$NGINX_PORT" \
+                     -e "{\"vllm_endpoint\":{\"mode\":\"external\",\"external\":{\"url\":\"http://localhost:$NGINX_PORT\"}}}" \
++                    -e "guidellm_no_cgroup_limits=$CLI_NO_LIMITS" \
+                     "${audio_extra_args[@]}" \
+                     -e "audio_p95_target=$AUDIO_P95_TARGET" \
+                     -e "vllm_audio_deps_bundled=true" \
+@@ -1800,6 +2069,62 @@ else
+     echo "  [INFO] --quant OFF    : base image"
+ fi
+ 
++echo ""
++echo "  --- pod ---"
++if ! $POD_MODE; then
++    echo "  [INFO] not a Kubernetes pod: no pod settings applied. The built-in defaults"
++    echo "         or your own NGINX_CORES / GUIDELLM_CPUS / VLLM_START_CORE stand."
++else
++    pod_origin() { if [[ -n "${POD_DERIVED[$1]:-}" ]]; then echo "derived from the pod"; else echo "as set"; fi; }
++    echo "  [OK]   pod            : $POD_HOST${CLI_POD:+ (named by --pod)}"
++    echo "  [OK]   pod cores      : ${POD_CPUS:-<unreadable>}, memory node ${POD_MEMS:-<unreadable>} (from the pod's cgroup)"
++    echo "  [INFO] guidellm       : ${GUIDELLM_CPUS:-<unpinned>} ($(pod_origin guidellm)), memory node ${GUIDELLM_NUMA_NODE:-<default 0>} ($(pod_origin numa))"
++    echo "  [INFO] nginx          : $NGINX_CORES ($(pod_origin nginx))"
++    if $IS_EMBEDDING; then
++        echo "  [INFO] embedding      : $EMBEDDING_BENCH_CPUS ($(pod_origin embedding)), memory node ${EMBEDDING_BENCH_NUMA:-<all>} ($(pod_origin embedding_numa))"
++    fi
++    if [[ "$CLI_LMCACHE" == "true" ]]; then
++        if [[ -n "${LMCACHE_SERVER_CORES:-}" ]]; then
++            echo "  [INFO] lmcache server : $LMCACHE_SERVER_CORES (as set)"
++        else
++            echo "  [INFO] lmcache server : $NGINX_CORES, shared with nginx (LMCACHE_SERVER_CORES gives it its own)"
++        fi
++    fi
++    if [[ -n "$POD_VLLM_CORES" ]]; then
++        echo "  [INFO] vllm           : $POD_VLLM_CORES, $NUM_INSTANCES x $CORES_PER_INSTANCE cores, ${VLLM_RESERVED_CPUS_PER_INSTANCE:-0} per instance kept free of OpenMP ($(pod_origin vllm))"
++    else
++        echo "  [INFO] vllm           : no core block fits ($NUM_INSTANCES x $CORES_PER_INSTANCE from core $VLLM_START_CORE)"
++    fi
++    for _w in "${POD_WARNINGS[@]}"; do
++        echo "  [WARN] $_w"
++    done
++    if (( ${#POD_ERRORS[@]} > 0 )); then
++        for _e in "${POD_ERRORS[@]}"; do
++            echo "  [BAD]  $_e"
++        done
++        echo "         Unset a setting to have it derived from the pod, or choose values the pod"
++        echo "         has (cores ${POD_CPUS:-<unreadable>}, memory node ${POD_MEMS:-<unreadable>})."
++        preflight_ok=false
++    else
++        echo "  [OK]   core check     : every core is the pod's; no two roles share one"
++    fi
++    if $POD_NO_LIMITS_AUTO; then
++        echo "  [OK]   pinning        : CPU affinity -- --no-limits switched on, since this pod"
++        echo "                          cannot apply cgroup limits for $(whoami) (podman would ignore them)"
++    elif [[ "$CLI_NO_LIMITS" == "true" ]]; then
++        echo "  [OK]   pinning        : CPU affinity (--no-limits)"
++    else
++        echo "  [OK]   pinning        : cgroup cpuset (this pod delegates the cpuset controller)"
++    fi
++    if [[ -n "$POD_LAUNCHER_CPUS" ]]; then
++        if $DRY_RUN; then
++            echo "  [OK]   launcher       : would pin this script to $POD_LAUNCHER_CPUS, off vLLM's cores"
++        else
++            echo "  [OK]   launcher       : pinned to $POD_LAUNCHER_CPUS, off vLLM's cores"
++        fi
++    fi
++fi
++
+ # A per-rate window needs the harness to give each rate its own output name,
+ # which it takes from guidellm_output_suffix. A checkout without that support
+ # writes plain benchmarks.json for every rate into the one run directory the
+@@ -2002,7 +2327,7 @@ done
+ 
+ if ! $preflight_ok; then
+     echo ""
+-    echo "Pre-flight failed. Fix the [MISS] items above before running." >&2
++    echo "Pre-flight failed. Fix the [MISS] and [BAD] items above before running." >&2
+     exit 1
+ fi
+ 
+@@ -2048,6 +2373,11 @@ echo "  MaxCtxLen: $VLLM_MAX_MODEL_LEN ($MAX_MODEL_LEN_SOURCE)"
+ if $IS_VISION; then
+     echo "  MaxImages: $VISION_LIMIT_MM_PER_PROMPT per request"
+ fi
++if $POD_MODE; then
++    _pod_line="guidellm ${GUIDELLM_CPUS:-unpinned}, nginx $NGINX_CORES, vllm $POD_VLLM_CORES"
++    if [[ "$CLI_NO_LIMITS" == "true" ]]; then _pod_line+=" (CPU affinity)"; fi
++    echo "  Pod      : $POD_HOST, cores $POD_CPUS -- $_pod_line"
++fi
+ echo "  Log dir  : $LOG_DIR"
+ if [[ "$PROFILE" == "true" ]]; then
+     echo "  Profiler : ON -> $PROFILER_DIR/<test_name> (per-instance subdirs)"
+diff --git a/scripts/start.sh b/scripts/start.sh
+index 1e7af00e..729df838 100755
+--- a/scripts/start.sh
++++ b/scripts/start.sh
+@@ -36,7 +36,11 @@ Options:
+                   lmcache server wired to every instance via the MP connector.
+                   Zero-copy SHM transport; LMCACHE_PICKLE=1 selects ZMQ/pickle.
+                   Source dir: \$LMCACHE_SRC (default: \$HOME/LMCache)
+-  --no-limits     Skip cpuset/mem_limit/shm_size (for rootless/LSF environments)
++  --no-limits     Skip cpuset/mem_limit and vLLM's cap_add SYS_NICE /
++                  seccomp=unconfined (for rootless/LSF environments); CPUs are
++                  pinned by affinity (taskset) instead.
++                  Applied automatically on a Kubernetes pod that cannot create
++                  cgroups for you (podman would drop the limits silently).
+   --no-mem-limit  Drop mem_limit only; keep cpuset/shm_size/cap_add/security_opt
+   --profile       Enable torch profiler (forwarded to generate-config.sh):
+                   sets VLLM_TORCH_PROFILER_DIR per instance + mounts /profiler.
+@@ -47,6 +51,7 @@ Options:
+   -h, --help      Show this help
+ 
+ If generated/ directory doesn't exist, generate-config.sh runs automatically with defaults.
++On a Kubernetes pod it also runs when the existing compose does not pin to that pod's cores.
+ Pass configuration flags after --regenerate to customize (they forward to generate-config.sh).
+ 
+ Backend defaults to zentorch. Set BACKEND=native (or pass --native) to use the
+@@ -91,6 +96,22 @@ while [[ $# -gt 0 ]]; do
+     esac
+ done
+ 
++# On a Kubernetes pod that cannot create cgroups for this user, podman drops the
++# cpuset and memory limits without an error and vLLM runs on every core of the
++# pod. Pin by CPU affinity there instead, as --no-limits does.
++ON_POD=false
++if [[ -r "$SCRIPT_DIR/../pod/pod-core-layout.sh" ]]; then
++    # shellcheck source=../pod/pod-core-layout.sh
++    source "$SCRIPT_DIR/../pod/pod-core-layout.sh"
++    if pod_on_kubernetes; then
++        ON_POD=true
++    fi
++fi
++if $ON_POD && [[ " ${GENERATE_ARGS[*]} " != *" --no-limits "* ]] && ! pod_cgroup_delegated; then
++    GENERATE_ARGS+=("--no-limits")
++    echo "NOTE: this pod cannot apply cgroup limits for $(id -un); pinning by CPU affinity (--no-limits)."
++fi
++
+ case "$BACKEND" in
+     zentorch|native) ;;
+     *) echo "ERROR: invalid BACKEND='$BACKEND' (expected 'zentorch' or 'native')." >&2; exit 1 ;;
+@@ -239,6 +260,23 @@ if $USE_LMCACHE; then
+     echo ""
+ fi
+ 
++# The checkout is shared, so the compose may come from a run elsewhere. On this
++# pod one pinned the other way would leave the containers unpinned, and one for
++# another pod's cores would fail; regenerate it, which also runs the pod core
++# check.
++if $ON_POD && ! $REGENERATE && [[ -f "$COMPOSE_FILE" ]]; then
++    if [[ " ${GENERATE_ARGS[*]} " == *" --no-limits "* ]]; then
++        pin_key="x-cpu-affinity:"
++    else
++        pin_key="cpuset:"
++    fi
++    pinned=$(awk -v key="$pin_key" '$1 == key { gsub(/"/, "", $2); printf "%s%s", sep, $2; sep = "," }' "$COMPOSE_FILE")
++    if [[ -z "$pinned" || -n "$(cpulist_op minus "$pinned" "$(pod_cpus)" 2>/dev/null)" ]]; then
++        echo "NOTE: $COMPOSE_FILE does not pin to this pod's cores by ${pin_key%:}; regenerating it."
++        REGENERATE=true
++    fi
++fi
++
+ if (( ${#PASSTHRU_ARGS[@]} )) && ! $REGENERATE && [[ -f "$COMPOSE_FILE" ]]; then
+     echo "WARNING: ${PASSTHRU_ARGS[*]} only take effect with --regenerate; reusing $COMPOSE_FILE." >&2
+ fi
+@@ -586,6 +624,82 @@ if grep -q 'cpuset:' "$COMPOSE_FILE" 2>/dev/null; then
+     _apply_cpuset_pins
+ fi
+ 
++# Prints each CPU of a list such as "96-99,101" on its own line.
++_cpulist_expand() {
++    local part
++    local -a parts
++    IFS=, read -ra parts <<< "$1"
++    for part in "${parts[@]}"; do
++        if [[ "$part" == *-* ]]; then seq "${part%-*}" "${part#*-}"; else echo "$part"; fi
++    done
++}
++
++# Under --no-limits there is no cgroup to write, so generate-config records each
++# container's cores as x-cpu-affinity. vLLM pins itself with taskset in its
++# entrypoint; nginx:alpine has no taskset, so its processes are pinned from
++# here. Only threads allowed outside the container's cores are moved, which
++# leaves vLLM's per-core OpenMP binding untouched. Processes started with
++# `podman exec`, such as the health probes below, are children of conmon, not
++# of the container's main process, so this walk never sees them; they run on
++# the cores of the shell that started them.
++_apply_affinity_pins() {
++    local cname cpus pid p t key val allowed c threads moved failed
++    local -A want
++    while IFS='|' read -r cname cpus; do
++        [[ -z "$cname" || -z "$cpus" ]] && continue
++        pid=$(podman inspect "$cname" --format '{{.State.Pid}}' 2>/dev/null || true)
++        if [[ -z "$pid" || "$pid" == "0" ]]; then
++            echo "  WARN: $cname not running; cannot pin to $cpus"
++            continue
++        fi
++        want=()
++        for c in $(_cpulist_expand "$cpus"); do want[$c]=1; done
++        threads=0 moved=0 failed=0
++        for p in $(ps -e -o pid=,ppid= | awk -v root="$pid" '
++                { kids[$2] = kids[$2] " " $1 }
++                END {
++                    q[1] = root; n = 1
++                    for (i = 1; i <= n; i++) {
++                        print q[i]
++                        m = split(kids[q[i]], k, " ")
++                        for (j = 1; j <= m; j++) q[++n] = k[j]
++                    }
++                }'); do
++            for t in /proc/"$p"/task/[0-9]*; do
++                allowed=""
++                while read -r key val; do
++                    if [[ "$key" == Cpus_allowed_list: ]]; then allowed=$val; break; fi
++                done 2>/dev/null < "$t/status" || true
++                [[ -z "$allowed" ]] && continue
++                threads=$(( threads + 1 ))
++                [[ "$allowed" == "$cpus" ]] && continue
++                for c in $(_cpulist_expand "$allowed"); do
++                    [[ -n "${want[$c]:-}" ]] && continue
++                    if taskset -cp "$cpus" "${t##*/}" >/dev/null 2>&1; then
++                        moved=$(( moved + 1 ))
++                    else
++                        failed=$(( failed + 1 ))
++                    fi
++                    break
++                done
++            done
++        done
++        echo "  $cname -> cores $cpus: $threads thread(s), $moved re-pinned"
++        if (( failed > 0 )); then
++            echo "  WARN: $failed thread(s) of $cname could not be pinned to $cpus"
++        fi
++    done < <(awk '
++        function emit() { if (name != "" && cpus != "") print name "|" cpus; name = cpus = "" }
++        /container_name:/ { emit(); name = $2 }
++        /x-cpu-affinity:/ { cpus = $2; gsub(/"/, "", cpus) }
++        END { emit() }
++    ' "$COMPOSE_FILE")
++}
++if grep -q 'x-cpu-affinity:' "$COMPOSE_FILE" 2>/dev/null; then
++    echo "--- Enforcing CPU affinity (--no-limits: no cgroup cpuset) ---"
++    _apply_affinity_pins
++fi
++
+ echo ""
+ echo "--- Container status ---"
+ podman ps --filter "name=vllm-" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
+@@ -715,6 +829,12 @@ done
+ echo ""
+ echo "Load balancer is serving the backend pool."
+ 
++if grep -q 'x-cpu-affinity:' "$COMPOSE_FILE" 2>/dev/null; then
++    echo ""
++    echo "--- CPU affinity check (every thread of every container) ---"
++    _apply_affinity_pins
++fi
++
+ echo ""
+ echo "--- Final status ---"
+ podman ps --filter "name=vllm-" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
