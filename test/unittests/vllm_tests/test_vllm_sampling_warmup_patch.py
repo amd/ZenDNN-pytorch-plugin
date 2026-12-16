@@ -49,6 +49,9 @@ class TestSamplingWarmupPatch(unittest.TestCase):
         with (
             unittest.mock.patch.dict(os.environ, {"ZENTORCH_SAMPLING_WARMUP": "1"}),
             unittest.mock.patch.object(
+                patch, "vllm_has_upstream_warmup", return_value=False
+            ),
+            unittest.mock.patch.object(
                 patch, "patch_now_or_on_import", return_value=True
             ) as hook,
         ):
@@ -60,6 +63,9 @@ class TestSamplingWarmupPatch(unittest.TestCase):
         patch = _patch_module()
         with (
             unittest.mock.patch.dict(os.environ, {"ZENTORCH_SAMPLING_WARMUP": "1"}),
+            unittest.mock.patch.object(
+                patch, "vllm_has_upstream_warmup", return_value=False
+            ),
             unittest.mock.patch.dict(
                 sys.modules,
                 {
@@ -82,6 +88,34 @@ class TestSamplingWarmupPatch(unittest.TestCase):
         ):
             self.assertFalse(patch._apply_sampling_warmup_patch())
         hook.assert_not_called()
+
+    def test_skipped_when_vllm_has_the_fix(self):
+        patch = _patch_module()
+        with (
+            unittest.mock.patch.dict(os.environ, {"ZENTORCH_SAMPLING_WARMUP": "1"}),
+            unittest.mock.patch.object(
+                patch, "vllm_has_upstream_warmup", return_value=True
+            ),
+            unittest.mock.patch.object(patch, "patch_now_or_on_import") as hook,
+        ):
+            self.assertFalse(patch._apply_sampling_warmup_patch())
+        hook.assert_not_called()
+
+    def test_upstream_fix_version_boundary(self):
+        patch = _patch_module()
+        for version, expected in [
+            ("0.33.0+cpu", False),
+            ("0.34.0+cpu", False),
+            ("0.35.0rc2+cpu", True),
+            ("0.35.0", True),
+            ("0.35.0+cpu", True),
+            (None, False),
+        ]:
+            fake_vllm = types.ModuleType("vllm")
+            if version is not None:
+                fake_vllm.__version__ = version
+            with unittest.mock.patch.dict(sys.modules, {"vllm": fake_vllm}):
+                self.assertEqual(patch.vllm_has_upstream_warmup(), expected, version)
 
 
 @unittest.skipUnless(VLLM_AVAILABLE, "vLLM not installed")
@@ -186,6 +220,8 @@ class TestCPUWorkerDrivesRegistry(unittest.TestCase):
 
         if not current_platform.is_cpu():
             raise unittest.SkipTest("CPU worker only")
+        if _patch_module().vllm_has_upstream_warmup():
+            raise unittest.SkipTest("vLLM drives the registry itself (vllm#64522)")
         import vllm.v1.worker.cpu.shm  # noqa: F401  loaded by every CPU worker
         import vllm.v1.worker.gpu.warmup as warmup
 

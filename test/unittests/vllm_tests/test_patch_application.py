@@ -36,8 +36,6 @@ _PATCH_TARGETS = [
     ("GatedDeltaNet",
      "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
      "QwenGatedDeltaNetAttention", "_zentorch_gdn_patched", "forward_cpu"),
-    ("CPUSamplingWarmup", "vllm.v1.worker.gpu.warmup",
-     "warmup_kernels", "_zentorch_drives_registry", None),
     ("Da8w8Prepack",
      "vllm.model_executor.kernels.linear.scaled_mm.zentorch",
      "ZentorchInt8ScaledMMLinearKernel", "_zentorch_da8w8_prepack_patched",
@@ -133,6 +131,14 @@ class TestPatchApplication(unittest.TestCase):
                 "zentorch", ir.ops.rms_norm.impls,
                 "RMSNorm: ZENTORCH_NORM_FUSION=0 should leave rms_norm native",
             )
+
+    def test_applies_CPUSamplingWarmup(self):
+        """The vllm#64522 backport lands below vLLM 0.35 and stays out from 0.35 on."""
+        from zentorch.vllm import _sampling_warmup_patch as sw
+
+        warmup = importlib.import_module(sw._WARMUP_MODULE)
+        applied = getattr(warmup.warmup_kernels, "_zentorch_drives_registry", False)
+        self.assertEqual(applied, not sw.vllm_has_upstream_warmup())
 
     def test_wna16_zen_cpu_backend_is_native(self):
         """vLLM provides the native ZEN_CPU WNA16 MoE backend."""

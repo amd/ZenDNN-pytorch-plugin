@@ -217,6 +217,11 @@ def _register_int8_moe_patches(mod) -> None:
     orig_process_weights = method_cls.process_weights_after_loading
     int8_quant_config_params = inspect.signature(make_int8_moe_quant_config).parameters
     native_zen_experts_cls = getattr(cpu_moe, "ZenCPUExpertsInt8", None)
+    # From vLLM 0.35 the in-tree experts pad their own weights at load time;
+    # padding again would copy every expert a second time.
+    native_pads_weights = native_zen_experts_cls is not None and (
+        "process_weights_after_loading" in vars(native_zen_experts_cls)
+    )
 
     def _zen_init(self, *args, **kwargs):
         moe = kwargs.get("moe", args[2] if len(args) > 2 else None)
@@ -311,7 +316,8 @@ def _register_int8_moe_patches(mod) -> None:
             orig_process_weights(self, layer)
             # In-tree ZenCPUExpertsInt8 reaches the same ZenDNN reorder, so it
             # needs the slack too. Skipped when the routed kernel will read it.
-            _pad_moe_weights_for_inplace(layer)
+            if not native_pads_weights:
+                _pad_moe_weights_for_inplace(layer)
             return
 
         # Relayout first: the original then reads w13 scales/biases to build

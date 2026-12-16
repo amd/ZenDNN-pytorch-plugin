@@ -19,7 +19,7 @@ from op_tests.test_prefill_sdpa_attn import ATOL, RTOL, prefill_op_case  # noqa:
 
 @unittest.skipUnless(VLLM_AVAILABLE, "vLLM not installed")
 class TestPrefillSdpaPatch(unittest.TestCase):
-    """The patch reads only CPUAttentionBackendImpl state vLLM 0.33-0.34 set."""
+    """The patch reads only CPUAttentionBackendImpl state vLLM 0.33-0.35 set."""
 
     @staticmethod
     def _make_fake_cpu_attn_module():

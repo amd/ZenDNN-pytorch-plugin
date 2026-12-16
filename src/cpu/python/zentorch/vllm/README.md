@@ -37,11 +37,11 @@ The plugin uses vLLM's platform and general plugin entry points to:
 
 | Component | Version | Notes |
 |-----------|---------|-------|
-| vLLM | 0.33.0 – 0.34.0 | Validated releases (`VLLM_MIN_VERSION`–`VLLM_MAX_VERSION`). Older releases, pre-releases and newer, unvalidated patches (e.g. 0.34.1) are rejected; the plugin falls back to the stock CPU platform. |
+| vLLM | 0.33.0 – 0.35.0 | Validated releases (`VLLM_MIN_VERSION`–`VLLM_MAX_VERSION`). Older releases, pre-releases and newer, unvalidated patches (e.g. 0.35.1) are rejected; the plugin falls back to the stock CPU platform. |
 | Python | 3.12 | |
-| PyTorch | 2.14.0 | Auto-installed by vLLM 0.33 and 0.34 (`torch==2.14.0+cpu`); the plugin accepts any PyTorch 2.14.x. |
+| PyTorch | 2.14.0 | Auto-installed by vLLM 0.33 to 0.35 (`torch==2.14.0+cpu`); the plugin accepts any PyTorch 2.14.x. |
 
-> **Note:** This plugin supports only vLLM 0.33.0 and 0.34.0 on PyTorch 2.14. vLLM 0.x is
+> **Note:** This plugin supports only vLLM 0.33.0 to 0.35.0 on PyTorch 2.14. vLLM 0.x is
 > not semver-stable, so newer patch releases are rejected until validated and
 > `VLLM_MAX_VERSION` is bumped. Support for vLLM 0.27–0.32 (PyTorch 2.13) and the
 > patches only those releases needed has been removed now that vLLM 0.33 does the
@@ -89,7 +89,7 @@ The plugin leverages AMD EPYC specific intrinsics and optimizations to accelerat
 **Plugin Entry Points** (`__init__.py`)
 - Registered via `vllm.platform_plugins` and `vllm.general_plugins`
 - Applies the Zen-specific patches before model initialization
-- Validates vLLM (0.33.0–0.34.0) and PyTorch (2.14.x) compatibility, else falls back to the stock CPU platform
+- Validates vLLM (0.33.0–0.35.0) and PyTorch (2.14.x) compatibility, else falls back to the stock CPU platform
 
 ---
 
@@ -108,14 +108,15 @@ The plugin leverages AMD EPYC specific intrinsics and optimizations to accelerat
 2. **Build vLLM from Source:**
    - Follow the official [vLLM Installation Guide](https://docs.vllm.ai/en/stable/getting_started/installation/cpu/#build-wheel-from-source) for detailed, step-by-step instructions.
 
-     > **Important:** Pre-built vLLM CPU binaries are available from [0.13.0](https://docs.vllm.ai/en/stable/getting_started/installation/cpu/#pre-built-wheels), so all currently supported versions can use the published CPU wheels. The 0.33.0 and 0.34.0 CPU wheels are tagged `manylinux_2_39` and need glibc 2.39+ (e.g. Ubuntu 24.04).
+     > **Important:** Pre-built vLLM CPU binaries are available from [0.13.0](https://docs.vllm.ai/en/stable/getting_started/installation/cpu/#pre-built-wheels), so all currently supported versions can use the published CPU wheels. The 0.33.0 to 0.35.0 CPU wheels are tagged `manylinux_2_39` and need glibc 2.39+ (e.g. Ubuntu 24.04).
 
-   - Supported versions: 0.33.0 and 0.34.0. Check out the matching release tag (e.g. `v0.34.0`) before building.
+   - Supported versions: 0.33.0 to 0.35.0. Check out the matching release tag (e.g. `v0.35.0`) before building.
 
 3. **Install zentorch:**
 
    | vLLM version | PyTorch version (auto-installed by vLLM) | zentorch install method |
    |--------------|-----------------|------------------------|
+   | 0.35.0 | 2.14.0+cpu | PyPI or source |
    | 0.34.0 | 2.14.0+cpu | PyPI or source |
    | 0.33.0 | 2.14.0+cpu | PyPI or source |
 

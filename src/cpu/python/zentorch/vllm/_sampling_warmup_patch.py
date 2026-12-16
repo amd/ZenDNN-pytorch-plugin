@@ -5,7 +5,7 @@
 
 """Warm up the remaining CPU sampling kernels before serving.
 
-Backport of vllm-project/vllm#64522 for vLLM 0.33-0.34. On the Triton CPU model
+Backport of vllm-project/vllm#64522 for vLLM 0.33-0.34 (0.35 ships it). On the Triton CPU model
 runner, three gaps leave Triton compiles for the first requests after the server
 reports ready, adding seconds to their TTFT:
 
@@ -20,8 +20,8 @@ lazily right before warmup. vLLM resolves the platform plugin from inside the
 imports of ``cpu.shm`` and ``triton_utils``, so those modules can be partially
 initialized when the plugin registers and must not be touched before then.
 
-Drop this patch once the supported window starts at a vLLM release that
-contains #64522. Opt out with ZENTORCH_SAMPLING_WARMUP=0.
+From vLLM 0.35 the patch is not applied. Drop it once the supported window
+starts at 0.35. Opt out with ZENTORCH_SAMPLING_WARMUP=0.
 """
 
 from __future__ import annotations
@@ -33,6 +33,9 @@ from zentorch._logging import get_logger
 from zentorch.vllm._import_hook import patch_now_or_on_import
 
 logger = get_logger(__name__)
+
+# First vLLM release that contains vllm-project/vllm#64522.
+_UPSTREAM_FIX_VERSION = "0.35.0"
 
 _SHM_MODULE = "vllm.v1.worker.cpu.shm"
 _WARMUP_MODULE = "vllm.v1.worker.gpu.warmup"
@@ -101,8 +104,31 @@ def _patch_warmup_kernels() -> bool:
     return True
 
 
+def vllm_has_upstream_warmup() -> bool:
+    """True when the loaded vLLM already contains vllm-project/vllm#64522."""
+    from packaging import version as pkg_version
+
+    ver = getattr(sys.modules.get("vllm"), "__version__", None)
+    if not ver:
+        return False
+    try:
+        parsed = pkg_version.parse(ver.split("+")[0])
+    except pkg_version.InvalidVersion:
+        return False
+    # 0.35 pre-releases carry the fix too.
+    return pkg_version.parse(parsed.base_version) >= pkg_version.parse(
+        _UPSTREAM_FIX_VERSION
+    )
+
+
 def _apply_sampling_warmup_patch() -> bool:
     if os.environ.get("ZENTORCH_SAMPLING_WARMUP", "1") == "0":
         logger.debug("[zentorch] CPU sampling warmup patch disabled")
+        return False
+    if vllm_has_upstream_warmup():
+        logger.debug(
+            "[zentorch] vLLM warms the CPU sampling kernels itself (vllm#64522); "
+            "skipping the sampling warmup patch"
+        )
         return False
     return patch_now_or_on_import(_WARMUP_MODULE, _patch_warmup_kernels)

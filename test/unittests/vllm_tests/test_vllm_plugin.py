@@ -56,7 +56,7 @@ REMOVED_PATCHES = [
 
 @unittest.skipUnless(VLLM_AVAILABLE, "vLLM not installed")
 class TestVersionContract(unittest.TestCase):
-    """Accept only released vLLM 0.33.0 and 0.34.0 on PyTorch 2.14.x."""
+    """Accept only released vLLM 0.33.0 to 0.35.0 on PyTorch 2.14.x."""
 
     def test_base_version_strips_suffixes(self):
         from zentorch.vllm import _base_version
@@ -79,6 +79,8 @@ class TestVersionContract(unittest.TestCase):
             "0.33.1+cpu",
             "0.34.0",
             "0.34.0+cpu",
+            "0.35.0",
+            "0.35.0+cpu",
         ]:
             self.assertTrue(
                 is_supported_vllm(version),
@@ -101,9 +103,11 @@ class TestVersionContract(unittest.TestCase):
             "0.33.0rc3",
             "0.33.0.dev12+gabc1234.cpu",
             "0.34.0rc4+cpu",
-            "0.34.1",
-            "0.34.1+cpu",
-            "0.35.0",
+            "0.35.0rc2",
+            "0.35.0rc2+cpu",
+            "0.35.1",
+            "0.35.1+cpu",
+            "0.36.0",
             "1.0.0",
             "not-a-version",
         ]:
@@ -189,6 +193,12 @@ class TestRegisterContract(unittest.TestCase):
         self.assertEqual(result, "zentorch.vllm._platform.ZenCPUPlatform")
         apply_all.assert_called_once_with()
 
+    def test_accepts_supported_runtime_035(self):
+        plugin = self._fresh_source_module()
+        result, apply_all = self._register_with(plugin, "0.35.0+cpu")
+        self.assertEqual(result, "zentorch.vllm._platform.ZenCPUPlatform")
+        apply_all.assert_called_once_with()
+
     def test_rejects_old_vllm(self):
         plugin = self._fresh_source_module()
         result, apply_all = self._register_with(plugin, "0.32.0+cpu")
@@ -197,7 +207,7 @@ class TestRegisterContract(unittest.TestCase):
 
     def test_rejects_future_vllm(self):
         plugin = self._fresh_source_module()
-        result, apply_all = self._register_with(plugin, "0.34.1+cpu")
+        result, apply_all = self._register_with(plugin, "0.35.1+cpu")
         self.assertIsNone(result)
         apply_all.assert_not_called()
 

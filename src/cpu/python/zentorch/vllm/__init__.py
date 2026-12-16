@@ -5,7 +5,7 @@
 
 """vLLM - zentorch integration via the plugin pattern.
 
-Supports released vLLM 0.33.0 and 0.34.0 on PyTorch 2.14.x; other versions fall
+Supports released vLLM 0.33.0 to 0.35.0 on PyTorch 2.14.x; other versions fall
 back to the stock CPU platform.
 
 Entry points:
@@ -63,8 +63,8 @@ logger = get_logger(__name__)
 # upper bound is explicit, not an open "< next minor" range: bump VLLM_MAX_VERSION
 # after validating each new patch release.
 VLLM_MIN_VERSION = "0.33.0"
-VLLM_MAX_VERSION = "0.34.0"
-# vLLM 0.33-0.34 pin torch 2.14.0; any 2.14.x patch release is accepted (zentorch's
+VLLM_MAX_VERSION = "0.35.0"
+# vLLM 0.33-0.35 pin torch 2.14.0; any 2.14.x patch release is accepted (zentorch's
 # native library is minor-locked, see zentorch/__init__.py).
 TORCH_VERSION = (2, 14)
 
@@ -106,7 +106,7 @@ def is_supported_vllm(ver: str | None) -> bool:
 
 
 def is_supported_torch() -> bool:
-    """True iff the running PyTorch is 2.14.x (the vLLM 0.33-0.34 CPU pin)."""
+    """True iff the running PyTorch is 2.14.x (the vLLM 0.33-0.35 CPU pin)."""
     from torch.torch_version import TorchVersion
 
     version = TorchVersion(torch.__version__)

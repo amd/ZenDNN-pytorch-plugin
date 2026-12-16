@@ -113,6 +113,58 @@ class TestInt8OracleSupportGates(unittest.TestCase):
 
 
 @unittest.skipUnless(VLLM_AVAILABLE, "vLLM not installed")
+class TestNativeInt8PaddingIsNotRepeated(unittest.TestCase):
+    """vLLM 0.35 pads in ZenCPUExpertsInt8.process_weights_after_loading."""
+
+    def _padded_after_load(self, native_cls):
+        from unittest import mock
+
+        from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
+        from vllm.model_executor.layers.fused_moe.experts import cpu_moe
+        from zentorch.vllm import _int8_moe_patch as patch
+
+        class FakeMethod:
+            def __init__(self, weight_quant, input_quant, moe):
+                self.moe = moe
+
+            def create_weights(self, *args, **kwargs):
+                return None
+
+            def get_fused_moe_quant_config(self, layer):
+                return None
+
+            def process_weights_after_loading(self, layer):
+                return None
+
+            def apply_monolithic(self, *args, **kwargs):
+                return None
+
+        module = types.ModuleType(patch._TARGET_MODULE)
+        setattr(module, patch._TARGET_CLASS, FakeMethod)
+        with mock.patch.object(
+            cpu_moe, "ZenCPUExpertsInt8", native_cls, create=True
+        ), mock.patch.object(patch, "_pad_moe_weights_for_inplace") as pad:
+            patch._register_int8_moe_patches(module)
+            moe = types.SimpleNamespace(routing_method=RoutingMethodType.Default)
+            method = FakeMethod(None, None, moe)
+            method.process_weights_after_loading(object())
+        return pad.called
+
+    def test_plugin_pads_when_native_experts_do_not(self):
+        class NativeWithoutPadding:
+            pass
+
+        self.assertTrue(self._padded_after_load(NativeWithoutPadding))
+
+    def test_plugin_skips_padding_when_native_experts_pad(self):
+        class NativeWithPadding:
+            def process_weights_after_loading(self, layer):
+                return None
+
+        self.assertFalse(self._padded_after_load(NativeWithPadding))
+
+
+@unittest.skipUnless(VLLM_AVAILABLE, "vLLM not installed")
 class TestPadMoEWeightsForInplace(unittest.TestCase):
     """The op does the padding; this is the walk over a layer's projections."""
 
