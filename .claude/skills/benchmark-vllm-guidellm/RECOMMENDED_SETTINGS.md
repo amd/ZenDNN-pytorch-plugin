@@ -35,10 +35,16 @@ The CPU binding depends on the run type:
 # Performance: one vLLM instance per 32 cores
 export VLLM_CPU_OMP_THREADS_BIND=auto    # 31 compute threads, 1 core for the API server and engine
 
+# Performance on a 32-core Kubernetes pod: one 30-core instance
+unset VLLM_CPU_OMP_THREADS_BIND          # 29 compute threads, 1 core for the API server and engine
+
 # Accuracy: one model on one 128-core socket
 export VLLM_CPU_OMP_THREADS_BIND=0-127
 numactl --cpunodebind=0 --interleave=0 <evaluation command>
 ```
+
+On a pod the harness pins by CPU affinity and rejects `auto`, see
+[Kubernetes pods](#kubernetes-pods).
 
 Precision:
 
@@ -117,6 +123,8 @@ Per-model settings:
   out `--kv-cache-dtype fp8_e4m3` (lm-eval `kv_cache_dtype`), also from
   `EXTRA_VLLM_ARGS`. The model uses MLA attention, and vLLM rejects an fp8 KV
   cache for MLA on CPU (ZENAI-5579).
+- **Laguna-XS-2.1 and Laguna-XS-2.1-INT4, performance:** GuideLLM needs a
+  tokenizer-only processor for them, see [LLM runs](#llm-runs).
 
 Models, from the ZenDNN v6.2 Model Support Matrix (`—`: that precision is not
 run for the model; `n/c`: the matrix lists the precision but links no
@@ -285,12 +293,14 @@ spans two nodes. The SI layout's cores 16-47 are in one node on NPS1 and NPS2.
 On NPS4 with 32 cores per node (a 128-core Turin), start at a node boundary
 instead, for example `VLLM_START_CORE=32`.
 
+On a Kubernetes pod, skip this section, see [Kubernetes pods](#kubernetes-pods).
+
 ### Harness variables
 
 ```bash
 export VLLM_IMAGE=<zentorch vLLM image>
 export HEALTH_TIMEOUT=2000
-export VLLM_CPU_OMP_THREADS_BIND=auto
+export VLLM_CPU_OMP_THREADS_BIND=auto    # bare metal; leave it unset on a Kubernetes pod
 export HF_HUB_DISABLE_XET=1
 export HF_TOKEN=<token with access to the gated repos>
 ```
@@ -309,7 +319,8 @@ How the settings above reach vLLM through the harness:
 | Context length | derived from the workload; `VLLM_MAX_MODEL_LEN` sets it explicitly |
 
 Pass `--no-mem-limit` to every `run_sweep.sh` call: it keeps the cpuset pinning
-and drops only the per-instance memory cap. The harness serves with prefix
+and drops only the per-instance memory cap (on a Kubernetes pod it changes
+nothing, see [Kubernetes pods](#kubernetes-pods)). The harness serves with prefix
 caching off and runs GuideLLM with the concurrent profile, warmup 0.1 and
 cooldown 30 s; those are its defaults.
 
@@ -320,6 +331,7 @@ cooldown 30 s; those are its defaults.
 | SI: Turin and Venice | 1 x 32 | 16-47 | 0-7 | 8-15 |
 | Turin MI: 2 x EPYC 9755, 256 cores | 4 x 32 | 128-255 | 1-15 | 16-31 |
 | Venice MI: 2 x EPYC 9996, 512 cores | 8 x 32 | 256-511 | 1-15 | 16-31 |
+| Kubernetes pod, 32 cores (pod-4: 128-159) | 1 x 30 | 130-159 | 129 | 128 |
 
 ```bash
 # SI (Turin, Venice)
@@ -334,6 +346,37 @@ export NGINX_CORES=1-15 GUIDELLM_CPUS=16-31 EMBEDDING_BENCH_CPUS=16-31 GUIDELLM_
 export NUM_INSTANCES=8 CORES_PER_INSTANCE=32 VLLM_START_CORE=256
 export NGINX_CORES=1-15 GUIDELLM_CPUS=16-31 EMBEDDING_BENCH_CPUS=16-31 GUIDELLM_NUMA_NODE=0
 ```
+
+A Kubernetes pod takes none of these exports, see
+[Kubernetes pods](#kubernetes-pods).
+
+### Kubernetes pods
+
+On a zendnn Kubernetes dev pod the harness runs vLLM, NGINX and GuideLLM on
+that one pod. Run it inside the pod through `pod/run-on-pod.sh`; setup and
+commands are in [pod/README.md](pod/README.md). The rest of this file applies,
+with these differences:
+
+- **Cores:** set none of the [Machine layouts](#machine-layouts) exports. They
+  name other pods' cores, and the pre-flight stops on them. The harness lays
+  the cores out from the pod instead: on a 32-core pod, GuideLLM gets the first
+  core, NGINX the second and vLLM the other 30. One of vLLM's cores is kept for
+  the API server and engine, so OpenMP gets 29.
+- **`VLLM_CPU_OMP_THREADS_BIND`:** leave it unset. podman drops cgroup limits on
+  the pods, so the harness switches to `--no-limits` and pins vLLM, NGINX and
+  GuideLLM by CPU affinity, and `generate-config.sh` refuses `auto` with
+  `--no-limits`.
+- **`--no-mem-limit`:** changes nothing, since `--no-limits` drops the memory
+  cap too; it can stay on the call.
+- **Host preparation:** skip it. The pods have no sudo, SMT is the host's
+  setting, and the harness's page-cache drop between models only warns.
+- **Audio:** the pods have no `/scratch`. Point `GUIDELLM_CACHE_DIR` at a
+  directory that exists, such as `/tmp/<user>-guidellm-cache` (deleted with the
+  pod) or one on NFS.
+- **Pods with more than 32 cores:** vLLM gets every core after GuideLLM's and
+  NGINX's, 62 on a 64-core Venice pod. For the 32-core instance, set
+  `GUIDELLM_CPUS` and `NGINX_CORES` so that vLLM gets the pod's last 32 cores,
+  as in the pod README's [core layout](pod/README.md#core-layout-and-checks).
 
 ### LLM runs
 
@@ -372,6 +415,30 @@ for spec in "RedHatAI/Qwen3.6-35B-A3B | qwen36-35b" \
 done
 ```
 
+Laguna-XS-2.1 and Laguna-XS-2.1-INT4 need their own processor for GuideLLM.
+GuideLLM 0.7.2 cannot read their `config.json` (custom code, and a RoPE layout
+its transformers 5.5.0 rejects), so the run fails before its first request.
+Give it a local directory with only the tokenizer files, one per checkpoint,
+as the GuideLLM role's `guidellm_processor`; the role mounts a local directory
+into the GuideLLM container. `run_sweep.sh` has no option for that variable
+yet, so add it through an `ansible-playbook` wrapper:
+
+```bash
+d=/tmp/$(id -un)-laguna
+hf download poolside/Laguna-XS-2.1 tokenizer.json tokenizer_config.json \
+    special_tokens_map.json chat_template.jinja --local-dir "$d/Laguna-XS-2.1"
+mkdir -p "$d/bin"
+printf '#!/bin/sh\nexec %s "$@" -e "guidellm_processor=$GUIDELLM_PROCESSOR_DIR"\n' \
+    "$(command -v ansible-playbook)" > "$d/bin/ansible-playbook"
+chmod +x "$d/bin/ansible-playbook"
+
+PATH="$d/bin:$PATH" GUIDELLM_PROCESSOR_DIR="$d/Laguna-XS-2.1" GUIDELLM_MAX_SECONDS=1440 \
+    ./run_sweep.sh -d bfloat16 -w code --no-mem-limit -m "poolside/Laguna-XS-2.1 | laguna-xs21"
+```
+
+The INT4 checkpoint gets its own directory, downloaded the same way from
+`poolside/Laguna-XS-2.1-INT4`.
+
 ### Vision-language runs
 
 The [LLM runs](#llm-runs) variables, with `-w vision` in place of `-w code`.
@@ -392,7 +459,7 @@ Before quoting vision numbers, read the two zentorch caveats under
 
 ```bash
 export GUIDELLM_CONTAINER_IMAGE=ghcr.io/vllm-project/guidellm:v0.8.1
-export GUIDELLM_CACHE_DIR=/scratch/guidellm-cache    # holds the multi-GB LibriSpeech dataset
+export GUIDELLM_CACHE_DIR=/scratch/guidellm-cache    # holds the multi-GB LibriSpeech dataset; pods have no /scratch
 export VLLM_KV_CACHE_SPACE=10
 export SET_ENV_VAR_BEFORE_VLLM_SERVE=""
 export EXTRA_VLLM_ARGS="--kv-cache-dtype fp8_e4m3 --mamba-ssm-cache-dtype bfloat16"
