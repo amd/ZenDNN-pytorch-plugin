@@ -226,8 +226,10 @@ Per-model settings:
 
 - **Qwen3-ASR and Voxtral** are not Whisper: they serve with a 4096 context
   (`VLLM_MAX_MODEL_LEN=4096`, see [Audio runs](#audio-runs)), and the
-  `whisper_vllm` accuracy command above does not apply. Their accuracy is the LibriSpeech word error rate through
-  `vllm serve` and `/v1/audio/transcriptions`.
+  `whisper_vllm` accuracy command above does not apply. Whisper accuracy still runs through lmms-eval;
+  these two are scored through `vllm serve` and `/v1/audio/transcriptions` instead: LibriSpeech
+  (test-clean, test-other) for Qwen3-ASR and FLEURS English for Voxtral. See `README_ACCURACY.md`
+  for the commands.
 - **Voxtral-Mini-4B-Realtime-2602:**
   `--tokenizer-mode mistral --config-format mistral --load-format mistral`.
 
