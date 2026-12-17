@@ -16,7 +16,6 @@ NGINX_CORES="${NGINX_CORES:-1-15}"
 LMCACHE_SERVER_CORES="${LMCACHE_SERVER_CORES:-$NGINX_CORES}"
 VLLM_START_CORE="${VLLM_START_CORE:-32}"
 MODEL_NAME="${MODEL_NAME:-meta-llama/Llama-3.1-8B-Instruct}"
-HF_TOKEN="${HF_TOKEN:-}"
 MEM_LIMIT="${MEM_LIMIT:-100g}"
 NGINX_MEM_LIMIT="${NGINX_MEM_LIMIT:-5g}"
 SHM_SIZE="${SHM_SIZE:-16g}"
@@ -243,7 +242,7 @@ Options:
 
 Environment variables:
   NUM_INSTANCES, CORES_PER_INSTANCE, NGINX_CORES, VLLM_START_CORE,
-  MODEL_NAME, HF_TOKEN, MEM_LIMIT, SHM_SIZE, VLLM_IMAGE, NGINX_IMAGE,
+  MODEL_NAME, MEM_LIMIT, SHM_SIZE, VLLM_IMAGE, NGINX_IMAGE,
   VLLM_KV_CACHE_SPACE, VLLM_MAX_MODEL_LEN, NGINX_PORT,
   HF_HUB_OFFLINE (0|1, default 1),
   BACKEND (zentorch|native, default zentorch),
@@ -254,6 +253,10 @@ Environment variables:
   VLLM_RESERVED_CPUS_PER_INSTANCE (cores per instance left free of OpenMP
     workers for vLLM's API server and engine core; default 1 with auto,
     otherwise 0)
+
+HF_TOKEN is not written to any generated file. The instances take it by name
+from the environment of podman-compose, so export it in the shell that runs
+start.sh.
 
 Example:
   # 3 instances on a 96-core CPU, starting at core 16
@@ -619,9 +622,11 @@ if $LMCACHE_SHM; then
 fi
 
 # --- Generate .env ---
+# HF_TOKEN stays out of .env and the compose file: podman-compose prints every
+# podman command it runs, -e values included, so the instances get the token
+# by name from the environment of the shell that runs podman-compose.
 cat > "$OUTPUT_DIR/.env" <<EOF
 MODEL_NAME=$MODEL_NAME
-HF_TOKEN=$HF_TOKEN
 MEM_LIMIT=$MEM_LIMIT
 HF_CACHE_DIR=$HF_CACHE_DIR
 EOF
@@ -864,7 +869,7 @@ EOF
     environment:
       - HF_HUB_OFFLINE=$HF_HUB_OFFLINE
       - HF_HOME=/opt/app-root/src/.cache/huggingface
-      - HF_TOKEN=\${HF_TOKEN}
+      - HF_TOKEN
       - VLLM_CPU_KVCACHE_SPACE=$VLLM_KV_CACHE_SPACE
 EOF
 
