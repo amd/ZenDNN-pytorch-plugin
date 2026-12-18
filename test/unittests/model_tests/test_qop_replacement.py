@@ -6,15 +6,17 @@
 """Model test for the qlinear pattern-matcher pass (`replace_with_zentorch_qops`).
 
 The pass folds a PT2E `dequantize -> zentorch_addmm/mm` chain into a single
-`zentorch_qlinear`. A Linear is quantized with X86InductorQuantizer or
-XNNPACKQuantizer and run through the real compile flow with
+`zentorch_qlinear`. A Linear is quantized with X86InductorQuantizer and run
+through the real compile flow with
 `backend="inductor"` (int8-GEMM reference) and `backend="zentorch"`, asserting
 the counter, numeric parity (Pillar 1), and -- on cpp_wrapper runs -- the
 qlinear AOTI shim with no `aten.full`-derived `*full*` kernel (Pillar 2).
 """
 
 import copy
+import os
 import unittest
+import unittest.mock
 import torch
 from torch.testing import FileCheck
 import sys
@@ -34,42 +36,29 @@ from unittest_utils import (  # noqa: 402
     test_with_freeze_opt_and_cpp_wrapper,
 )
 
+if has_zentorch:
+    from zentorch._optimize import _weight_prepack_pass_enabled
 
-def quantize_linear_pt2e(model, example_inputs, quantizer_type="x86"):
-    """PT2E-quantize a Linear.
 
-    ``x86`` is the X86InductorQuantizer recipe the pass matches: uint8
-    per-tensor activations and int8 per-channel weights. ``xnnpack`` uses
-    dynamic int8 activations and static per-tensor int8 weights. A bfloat16
-    Linear makes both dequants set out_dtype to bfloat16.
+def quantize_linear_pt2e(model, example_inputs):
+    """PT2E-quantize a Linear with the X86InductorQuantizer recipe the pass
+    matches: uint8 per-tensor activations and int8 per-channel weights. A
+    bfloat16 Linear makes both dequants set out_dtype to bfloat16.
     """
     from torchao.quantization.pt2e import move_exported_model_to_eval
     from torchao.quantization.pt2e.quantize_pt2e import prepare_pt2e, convert_pt2e
 
-    if quantizer_type == "x86":
-        from torchao.quantization.pt2e.quantizer.x86_inductor_quantizer import (
-            X86InductorQuantizer,
-            get_default_x86_inductor_quantization_config,
-        )
+    from torchao.quantization.pt2e.quantizer.x86_inductor_quantizer import (
+        X86InductorQuantizer,
+        get_default_x86_inductor_quantization_config,
+    )
 
-        quantizer = X86InductorQuantizer()
-        config = get_default_x86_inductor_quantization_config(
+    quantizer = X86InductorQuantizer()
+    quantizer.set_global(
+        get_default_x86_inductor_quantization_config(
             is_qat=False, is_dynamic=False, reduce_range=False
         )
-    elif quantizer_type == "xnnpack":
-        from torchao.testing.pt2e._xnnpack_quantizer import (
-            XNNPACKQuantizer,
-            get_symmetric_quantization_config,
-        )
-
-        quantizer = XNNPACKQuantizer()
-        config = get_symmetric_quantization_config(
-            is_per_channel=False, is_dynamic=True
-        )
-    else:
-        raise ValueError(f"Unsupported quantizer type: {quantizer_type!r}")
-
-    quantizer.set_global(config)
+    )
 
     with torch.no_grad():
         exported_model = torch.export.export(
@@ -184,30 +173,91 @@ class Test_Qlinear_Pattern_Matcher_Model(QLinearTestCase):
         self.assertEqual(zentorch_output.dtype, torch.bfloat16)
         self.assertEqual(native_output, zentorch_output, atol=1e-2, rtol=1e-2)
 
-    # Same dtype check on the XNNPACK graph. The x86 test never builds it:
-    # int8 dynamic activations, a per-tensor weight dequant, and a permute.
-    @torch.inference_mode()
-    def test_qlinear_xnnpack_f32_input_bf16_dequant(self):
-        shape = (2, 16)
-        model = Model(16, 16, bias=True).to(torch.bfloat16).eval()
-        example = torch.randn(*shape, dtype=torch.bfloat16)
-        native_qmodel = quantize_linear_pt2e(
-            model, (example,), quantizer_type="xnnpack"
+
+class QuantizedInputQLinear(torch.nn.Module):
+    """zentorch_qlinear on an already-quantized activation, as a direct caller
+    would pass it: int8 or uint8 input with a per-tensor zero point."""
+
+    def __init__(self, weight, weight_scales, input_scales, input_zero_points):
+        super().__init__()
+        self.register_buffer("weight", weight)
+        self.register_buffer("weight_scales", weight_scales)
+        self.register_buffer("input_scales", input_scales)
+        self.register_buffer("input_zero_points", input_zero_points)
+
+    def forward(self, x):
+        return torch.ops.zentorch.zentorch_qlinear(
+            x,
+            self.weight,
+            self.input_scales,
+            self.input_zero_points,
+            self.weight_scales,
+            None,
+            None,
+            None,
+            None,
+            torch.float32,
         )
-        zentorch_qmodel = copy.deepcopy(native_qmodel)
 
-        inputs = torch.randn(*shape, dtype=torch.float32)
 
-        reset_dynamo()
-        native_output = torch.compile(native_qmodel, backend="inductor")(inputs)
+@unittest.skipIf(not has_zentorch, "ZENTORCH is not installed")
+@unittest.skipIf(
+    has_zentorch and not torch.ops.zentorch.zentorch_is_avx512_supported(),
+    "INT8 qlinear kernels require AVX512",
+)
+class Test_Qlinear_Weight_Prepack_Guard(QLinearTestCase):
+    """ZenDNN rejects an AOCL-DLP prepacked weight for a signed int8 input with
+    a zero point, and the format is chosen at run time, so the freezing prepack
+    pass leaves that qlinear plain; a uint8 input with a zero point is still
+    prepacked."""
 
+    def setUp(self):
+        super().setUp()
+        env = unittest.mock.patch.dict(os.environ, {"ZENTORCH_WEIGHT_PREPACK": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        # ZENDNNL_MATMUL_ALGO is not pinned: ZenDNN reads it once per process.
+        if not _weight_prepack_pass_enabled():
+            self.skipTest("ZENDNNL_MATMUL_ALGO turns the weight prepack pass off")
+
+    def _run(self, input_dtype, zero_point, freeze, expect_prepack):
+        gen = torch.Generator().manual_seed(7)
+        m, k, n = 4, 64, 32
+        weight = torch.randint(-127, 128, (n, k), dtype=torch.int8, generator=gen)
+        weight_scales = torch.rand(n, generator=gen) * 0.01 + 0.001
+        input_scales = torch.tensor([0.05])
+        input_zero_points = torch.tensor([zero_point], dtype=torch.int32)
+        info = torch.iinfo(input_dtype)
+        x = torch.randint(info.min, info.max + 1, (m, k), dtype=input_dtype, generator=gen)
+        ref = ((x.float() - zero_point) * input_scales) @ (
+            weight.float() * weight_scales[:, None]
+        ).t()
+
+        model = QuantizedInputQLinear(
+            weight, weight_scales, input_scales, input_zero_points
+        ).eval()
         counters.clear()
         reset_dynamo()
-        zentorch_output = torch.compile(zentorch_qmodel, backend="zentorch")(inputs)
+        output, _ = test_with_freeze_opt_and_cpp_wrapper(
+            torch.compile(model, backend="zentorch"), (x,), freeze, False
+        )
+        self.assertEqual(
+            counters["zentorch"]["zentorch_weight_prepack_for_dynamic_qlinear"],
+            1 if expect_prepack else 0,
+        )
+        self.assertEqual(output, ref, atol=1e-2, rtol=1e-2)
 
-        self.assertEqual(counters["zentorch"]["zentorch_qlinear"], 1)
-        self.assertEqual(zentorch_output.dtype, torch.bfloat16)
-        self.assertEqual(native_output, zentorch_output, atol=1e-2, rtol=1e-2)
+    @torch.inference_mode()
+    def test_int8_input_with_zero_point_is_not_prepacked(self):
+        for freeze in (False, True):
+            with self.subTest(freeze=freeze):
+                self._run(torch.int8, 3, freeze, expect_prepack=False)
+
+    @torch.inference_mode()
+    def test_uint8_input_with_zero_point_is_prepacked_when_frozen(self):
+        for freeze in (False, True):
+            with self.subTest(freeze=freeze):
+                self._run(torch.uint8, 128, freeze, expect_prepack=freeze)
 
 
 if __name__ == "__main__":

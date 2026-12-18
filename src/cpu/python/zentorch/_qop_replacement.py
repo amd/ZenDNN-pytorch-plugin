@@ -187,25 +187,6 @@ def _get_input_dtype(input_node):
     return None
 
 
-def _signed_int8_activation(match, input_arg):
-    """Return the quantize node for a signed int8 activation.
-
-    zentorch_qlinear re-quantizes a float activation as uint8 whenever a zero
-    point is present. A range that starts below 0 is signed int8, and that
-    quantize node is already the right input.
-    """
-    quantize = torch.ops.quantized_decomposed.quantize_per_tensor.tensor
-    for node in match.nodes:
-        if (
-            node.op == "call_function"
-            and node.target == quantize
-            and node.args
-            and node.args[0] is input_arg
-        ):
-            return node
-    return input_arg
-
-
 def _splice_zentorch_qlinear(
     match,
     *,
@@ -218,7 +199,6 @@ def _splice_zentorch_qlinear(
     weight_zp_arg,
     weight_zp_needs_int32_cast=False,
     out_dtype=None,
-    activation_quant_min=0,
 ):
     """Replace the matched root with a `zentorch_qlinear.default` call, interning
     scalar qparams as get_attr buffers and casting per-channel weight zp to int32
@@ -248,19 +228,11 @@ def _splice_zentorch_qlinear(
     output_dtype = (
         out_dtype or _get_input_dtype(root) or _get_input_dtype(input_arg)
     )
-    # uint8 activations (quant min 0) stay on the float input. The kernel
-    # quantizes those as uint8. Signed int8 must pass the quantize node.
-    qlinear_input = (
-        _signed_int8_activation(match, input_arg)
-        if activation_quant_min < 0
-        else input_arg
-    )
-
     with graph.inserting_before(root):
         new_node = graph.call_function(
             torch.ops.zentorch.zentorch_qlinear.default,
             args=(
-                qlinear_input,
+                input_arg,
                 weight_arg,
                 input_scales,
                 input_zps,
@@ -282,176 +254,10 @@ def _splice_zentorch_qlinear(
     counters["zentorch"]["zentorch_qlinear"] += 1
 
 
-# XNNPACKQuantizer patterns
+# X86InductorQuantizer patterns
 
 # Shared by the input and weight dequants, so they must agree on out_dtype.
 _DQ_OUT_DTYPE = KeywordArg("out_dtype")
-
-
-@register_graph_pattern(
-    CallFunction(  # Root: zentorch_addmm
-        torch.ops.zentorch.zentorch_addmm.default,
-        Arg(),  # bias
-        CallFunction(  # Input: dequant(quant(x)), tensor-typed qparams
-            torch.ops.quantized_decomposed.dequantize_per_tensor.tensor,
-            CallFunction(
-                torch.ops.quantized_decomposed.quantize_per_tensor.tensor,
-                Arg(), Arg(), Arg(), -128, 127, torch.int8,
-            ),
-            Arg(), Arg(), -128, 127, torch.int8,
-            out_dtype=_DQ_OUT_DTYPE,
-        ),
-        CallFunction(  # Weight: permute(dequant_per_tensor(w))
-            torch.ops.aten.permute.default,
-            CallFunction(
-                torch.ops.quantized_decomposed.dequantize_per_tensor.default,
-                Arg(), Arg(), Arg(), -127, 127, torch.int8,
-                out_dtype=_DQ_OUT_DTYPE,
-            ),
-            [1, 0],
-        ),
-    ),
-    pass_dict=matcher_pass,
-    extra_check=functools.partial(is_valid_fp16, "zentorch_qlinear"),
-)
-def qint8_dq_addmm_bias_computed_params_replacement_decorated(
-    match: Match,
-    bias_arg,
-    input_arg,
-    scale_arg,
-    zp_arg,
-    same_scale_arg,
-    same_zp_arg,
-    weight_arg,
-    weight_scale_arg,
-    weight_zp_arg,
-    *,
-    out_dtype=None,
-):
-    _splice_zentorch_qlinear(
-        match,
-        input_arg=input_arg,
-        weight_arg=weight_arg,
-        bias_arg=bias_arg,
-        input_scale_arg=scale_arg,
-        input_zp_arg=zp_arg,
-        weight_scale_arg=weight_scale_arg,
-        weight_zp_arg=weight_zp_arg,
-        out_dtype=out_dtype,
-        activation_quant_min=-128,
-    )
-
-
-@register_graph_pattern(
-    CallFunction(  # Root: zentorch_addmm
-        torch.ops.zentorch.zentorch_addmm.default,
-        Arg(),  # bias
-        CallFunction(  # Input: dequant(quant(x)), tensor-typed qparams
-            torch.ops.quantized_decomposed.dequantize_per_tensor.tensor,
-            CallFunction(
-                torch.ops.quantized_decomposed.quantize_per_tensor.tensor,
-                Arg(), Arg(), Arg(), -128, 127, torch.int8,
-            ),
-            Arg(), Arg(), -128, 127, torch.int8,
-            out_dtype=_DQ_OUT_DTYPE,
-        ),
-        CallFunction(  # Weight: permute(dequant_per_channel(w))
-            torch.ops.aten.permute.default,
-            CallFunction(
-                torch.ops.quantized_decomposed.dequantize_per_channel.default,
-                Arg(), Arg(), Arg(), Arg(), -127, 127, torch.int8,
-                out_dtype=_DQ_OUT_DTYPE,
-            ),
-            [1, 0],
-        ),
-    ),
-    pass_dict=matcher_pass,
-    extra_check=functools.partial(is_valid_fp16, "zentorch_qlinear"),
-)
-def qint8_dq_addmm_bias_per_channel_replacement_decorated(
-    match: Match,
-    bias_arg,
-    input_arg,
-    scale_arg,
-    zp_arg,
-    same_scale_arg,
-    same_zp_arg,
-    weight_arg,
-    weight_scale_arg,
-    weight_zp_arg,
-    weight_axis_arg,
-    *,
-    out_dtype=None,
-):
-    _splice_zentorch_qlinear(
-        match,
-        input_arg=input_arg,
-        weight_arg=weight_arg,
-        bias_arg=bias_arg,
-        input_scale_arg=scale_arg,
-        input_zp_arg=zp_arg,
-        weight_scale_arg=weight_scale_arg,
-        weight_zp_arg=weight_zp_arg,
-        weight_zp_needs_int32_cast=True,
-        out_dtype=out_dtype,
-        activation_quant_min=-128,
-    )
-
-
-def _convert_float64_replacement_impl(arg1):
-    return (arg1,)
-
-
-@register_graph_pattern(
-    CallFunction(
-        torch.ops.prims.convert_element_type.default,
-        Arg(),
-        torch.float64,
-    ),
-    extra_check=lambda match: (
-        match.args[0].meta["tensor_meta"].dtype == torch.float32
-    ),
-    pass_dict=matcher_pass,
-)
-def convert_float64_replacement_decorated(
-    match: Match,
-    arg1,
-):
-    match.replace_by_example(_convert_float64_replacement_impl, [arg1])
-
-
-def _convert_int64_clamp_max_replacement_impl(
-    arg1,
-    arg2,
-):
-    output = torch.ops.aten.clamp_max.default(arg1, arg2)
-    return (output,)
-
-
-@register_graph_pattern(
-    CallFunction(
-        torch.ops.prims.convert_element_type.default,
-        CallFunction(
-            torch.ops.aten.clamp_max.default,
-            Arg(),
-            Arg(),
-        ),
-        torch.int64,
-    ),
-    pass_dict=matcher_pass,
-)
-def convert_int64_clamp_max_replacement_decorated(
-    match: Match,
-    arg1,
-    arg2,
-):
-    match.replace_by_example(_convert_int64_clamp_max_replacement_impl, [arg1, arg2])
-
-
-# XNNPACKQuantizer patterns end #
-
-
-# X86InductorQuantizer patterns
 
 
 @register_graph_pattern(

@@ -19,6 +19,7 @@ from torch._inductor.pattern_matcher import (
     register_graph_pattern,
     stable_topological_sort,
 )
+from torch.fx import Node
 from torch.fx.graph import Graph
 
 
@@ -97,8 +98,24 @@ def qlinear_weight_prepack_check(match: Match) -> bool:
     if is_weight_prepacked:
         return False
 
-    weight_zero_points = match.args[5]
-    return weight_zero_points is None
+    # Read the args by name: zentorch_qlinear and zentorch_qlinear_mul_add share
+    # this check.
+    node = match.output_node()
+    arg_index = {arg.name: i for i, arg in enumerate(node.target._schema.arguments)}
+    if node.args[arg_index["weight_zero_points"]] is not None:
+        return False
+
+    # ZenDNN rejects a weight prepacked in its AOCL-DLP format for a signed int8
+    # input with a zero point (native BRGEMM accepts it). The format is chosen
+    # at run time, so that input is left plain whatever the format. A float
+    # input is quantized to uint8 by the op, so only an already-quantized int8
+    # input is left plain, and so is an input of unknown dtype.
+    input_arg = node.args[arg_index["input"]]
+    input_val = input_arg.meta.get("val") if isinstance(input_arg, Node) else None
+    input_zero_points = node.args[arg_index["input_zero_points"]]
+    return input_zero_points is None or (
+        input_val is not None and input_val.dtype != torch.int8
+    )
 
 
 qlinear_args = [Arg() for _ in range(10)]

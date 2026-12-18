@@ -87,6 +87,14 @@ def _avx512_supported() -> bool:
     return zentorch_device_supported("zentorch_is_avx512_supported")
 
 
+def _weight_prepack_pass_enabled() -> bool:
+    """Whether the environment allows the freezing weight-prepack pass."""
+    return (
+        os.environ.get("ZENTORCH_WEIGHT_PREPACK", "1") == "1"
+        and os.environ.get("ZENDNNL_MATMUL_ALGO", "1") == "1"
+    )
+
+
 def optimize(fx_graph):
     """
     optimize:
@@ -134,11 +142,7 @@ def optimize(fx_graph):
         # update fake tensor metadata
         fake_tensor_updater.incremental_update()
 
-    if (
-        config.freezing
-        and os.environ.get("ZENTORCH_WEIGHT_PREPACK", "1") == "1"
-        and os.environ.get("ZENDNNL_MATMUL_ALGO", "1") == "1"
-    ):
+    if config.freezing and _weight_prepack_pass_enabled():
         # replace zendnn ops with zendnn custom passes
         optimized_graph = add_zentorch_weight_prepack_ops(optimized_graph)
 

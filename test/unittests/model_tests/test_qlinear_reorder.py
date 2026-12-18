@@ -205,7 +205,7 @@ class Test_Qlinear_Model(QLinearTestCase):
             cpp_wrapper,
         )
         self.assertEqual(counters["zentorch"]["optimized_reorder"], 2)
-        # Prepack is gated on missing weight zp (not input zp). These models
+        # Prepack needs no weight zp, and no zp on an int8 input. These models
         # always pass int8 weight zp, which get_comp_zero_points maps to None.
         # Mix graph: only the first op is zentorch_qlinear (relu/sigmoid are not
         # prepacked).
@@ -283,7 +283,7 @@ class Test_Qlinear_Model(QLinearTestCase):
             cpp_wrapper,
         )
         self.assertEqual(counters["zentorch"]["optimized_reorder"], 2)
-        # Prepack is gated on missing weight zp (not input zp). These models
+        # Prepack needs no weight zp, and no zp on an int8 input. These models
         # always pass int8 weight zp, which get_comp_zero_points maps to None.
         # Three zentorch_qlinear ops → three prepacks when frozen.
         prepacked_weights = 3 if freeze_opt else 0

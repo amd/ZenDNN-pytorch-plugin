@@ -417,12 +417,17 @@ def update_supported_dtypes(supported_dtypes, op_name=None):
 
 
 # Method to handle test with freezing enable
-# and parameterized based on freezing option
+# and parameterized based on freezing option. Restores the global freezing
+# config so it does not leak into later tests.
 def test_with_freeze_opt(compiled_graph, inputs, freeze_opt):
     if not isinstance(inputs, (tuple, list)):
         inputs = (inputs,)
+    prev_freezing = config.freezing
     config.freezing = freeze_opt
-    return compiled_graph(*inputs)
+    try:
+        return compiled_graph(*inputs)
+    finally:
+        config.freezing = prev_freezing
 
 
 # Runs a backend='zentorch' compiled graph under the given freeze / cpp_wrapper
