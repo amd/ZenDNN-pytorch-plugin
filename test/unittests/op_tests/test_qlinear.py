@@ -3,6 +3,9 @@
 # All rights reserved.
 # ******************************************************************************
 
+import os
+import subprocess
+import textwrap
 import unittest
 import torch
 import sys
@@ -117,6 +120,48 @@ class Test_Qlinear(QLinearTestCase):
             "Zentorch's INT8 kernels require the CPU to support AVX512 instructions."
             in str(context.exception)
         )
+
+    def test_qlinear_rejected_call_raises(self):
+        """ZenDNN rejects an AOCL-DLP prepacked weight (algo 1) for an int8
+        input with a zero point; the op must raise. The algo is read once per
+        process, hence the subprocess, and ZenDNN makes that check only with
+        its diagnostics on."""
+        if not torch.ops.zentorch.zentorch_is_avx512_supported():
+            self.skipTest("INT8 qlinear kernels require AVX512")
+        script = textwrap.dedent(
+            """
+            import torch
+            import zentorch  # noqa: F401
+
+            gen = torch.Generator().manual_seed(5)
+            x = torch.randint(-128, 128, (4, 64), dtype=torch.int8, generator=gen)
+            w = torch.randint(-127, 128, (32, 64), dtype=torch.int8, generator=gen)
+            ops = torch.ops.zentorch
+            w = ops.zentorch_weight_prepack_for_dynamic_qlinear(
+                w, True, per_token_src_scale=False
+            )
+            ops.zentorch_qlinear(
+                x, w, torch.tensor([0.05]), torch.tensor([3], dtype=torch.int32),
+                torch.rand(32, generator=gen) * 0.01 + 0.001,
+                None, None, None, None, torch.float32, is_weight_prepacked=True,
+            )
+            """
+        )
+        env = dict(
+            os.environ,
+            ZENDNNL_MATMUL_ALGO="1",
+            USE_ZENDNN_MATMUL_DIRECT="1",
+            ZENDNNL_DIAGNOSTICS_ENABLE="1",
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        self.assertNotEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("matmul_direct failed", proc.stderr)
 
     @QLinearTestCase.hypothesis_params_qlinear_itr(
         input_dim_opt_list=input_dim_opt,

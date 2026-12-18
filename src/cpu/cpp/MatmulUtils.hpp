@@ -874,10 +874,15 @@ inline void zendnnl_direct_kernel(
 
   params.plugin_op = zentorch_op_name;
 
-  zendnnl::lowoha::matmul::matmul_direct(
+  // A rejected call leaves result unwritten, so fail rather than return it.
+  const status_t status = zendnnl::lowoha::matmul::matmul_direct(
       'r' /* layout: row-major */, transA, transB, M, N, K, alpha, input_ptr,
       lda, weight_ptr, ldb, bias_ptr, 0.0f /* beta */, result_ptr, ldc,
       is_weight_const, batch_params, params);
+  ZENTORCH_CHECK(status == status_t::success, zentorch_op_name,
+                 ": matmul_direct failed with status ",
+                 static_cast<int>(status), " (M=", M, ", K=", K, ", N=", N,
+                 "); the ZenDNN log has the reason");
 }
 
 inline void set_matmul_context_attributes(
