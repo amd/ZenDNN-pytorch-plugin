@@ -60,8 +60,10 @@ DA8W4 and W4A16 load the same checkpoint. `VLLM_CPU_INT4_W4A8` selects the
 path: `1`, vLLM's default, quantizes the activations to int8 at run time
 (DA8W4); `0` keeps them in bfloat16 (W4A16). Even at `1`, only eligible layers
 run DA8W4 (symmetric `uint4b8`, no `g_idx`, `group_size % 4 == 0`, see
-`docs/DA8W4_design.md`); the others run W4A16 without a warning. The windows
-and real-time levels below do not cover W4A16 yet.
+`docs/DA8W4_design.md`); the others run W4A16 without a warning. The real-time
+levels below do not cover W4A16 yet. BatchMode runs it with the DA8W4 windows,
+as CI does, except where the Turin SI pods windows list W4A16; the real-time
+windows cover it.
 
 ### Performance and accuracy
 
@@ -537,8 +539,9 @@ Concurrency: 32 per instance (`GUIDELLM_RATES`: `[32]` SI, `[128]` Turin MI,
 per call. FP16 uses the BF16 window.
 
 The Gemma 4 12B, Mixtral, Qwen3-30B, gpt-oss and Qwen3-VL-8B windows are the
-ZenDNN 6.1 blog Turin MI windows (4 x 32, concurrency 128). CI uses the same
-windows on every machine.
+ZenDNN 6.1 blog Turin MI windows (4 x 32, concurrency 128). CI has used the
+same windows on every machine; the Turin SI pods need their own, after the
+table.
 
 | Model | BF16 / FP16 (s) | DA8W8 (s) | DA8W4 (s) |
 |---|---|---|---|
@@ -567,6 +570,29 @@ windows on every machine.
 `—`: that precision is not run for the model. `n/c`: the matrix lists the
 precision but links no checkpoint for it yet.
 
+Turin SI pods: use the windows below; an empty cell keeps the table's window,
+and W4A16 takes the DA8W4 window unless its column gives one. They end in the
+middle of a round of 32 requests on the pods, see
+[BatchMode rounds and the window](README.md#batchmode-rounds-and-the-window).
+
+| Model | BF16 (s) | DA8W8 (s) | DA8W4 (s) | W4A16 (s) |
+|---|---|---|---|---|
+| Mixtral-8x7B-Instruct-v0.1 | | | 1230 | |
+| gpt-oss-20b-BF16 | 810 | 450 | | |
+| Qwen3-30B-A3B-Instruct-2507 | | | 420 | |
+| granite-4.0-h-tiny | | | 480 | |
+| Qwen3.5-9B | 840 | 630 | 390 | 420 |
+| Phi-4-reasoning-plus | | 720 | 870 | |
+| Mistral-Small-3.1-24B-Instruct-2503 | 1560 | 900 | 1020 | |
+| gemma-4-12B-it | 1080 | 750 | 930 | |
+| gemma-4-E2B-it | 420 | | | |
+| gemma-4-E4B-it | 540 | | | |
+| Muse-Glimmer-30B | | 1200 | 990 | |
+| Qwen3.8-27B | 1860 | 1320 | 1320 | |
+| granite-4.2-8b | 690 | 450 | | |
+| Qwen3-VL-2B-Instruct | 540 | | | |
+| Qwen3-VL-8B-Instruct | 690 | 450 | 570 | 480 |
+
 ### Real-time concurrency
 
 SLA: TTFT p95 under 2 s and TPOT p95 at most 100 ms. The levels are the highest
@@ -580,36 +606,35 @@ above it:
 - Venice MI (8 x 32) has no real-time runs yet: start every model at 8, 16, 24.
 
 The runs use `-w chat` (512 input and 512 output tokens). Qwen3-VL uses `-w vision`
-(one 448x448 image plus 1024 text tokens in, 1024 out). Turin SI has two lists:
-the Turin pods (regular runs) and AWS EC2 (runs that still use AWS).
+(one 448x448 image plus 1024 text tokens in, 1024 out).
 
 Each cell gives the levels per precision, in the order of its column header.
 `a–b` is every level from a to b in the setup's step: 2 on SI (`2–6` = 2, 4, 6),
 4 on Turin MI (`12–20` = 12, 16, 20).
 
-| Model | Turin SI pods<br>BF16 / DA8W8 / DA8W4 | Turin SI AWS<br>BF16 / DA8W8 / DA8W4 | Venice SI pods<br>BF16 / FP16 / DA8W8 / DA8W4 | Turin MI (4 x 32)<br>BF16 / DA8W8 / DA8W4 |
-|---|---|---|---|---|
-| Mixtral-8x7B-Instruct-v0.1 | 2–4 / 2–4 / 2–4 | 2–4 / 2–10 / 2–4 | 2–4 / 2–4 / 2–4 / 2–4 | 4–8 / 4–8 / 4–8 |
-| Qwen3.6-35B-A3B | 2–4 / 2–6 / 4–8 | 2–4 / 4–8 / 4–8 | 2–6 / 2–4 / 4–8 / 4–8 | 4–8 / 8–16 / 20–28 |
-| gemma-4-26B-A4B-it | 2–4 / 4–8 / 2–4 | 2–4 / 4–8 / 8–12 | 2–6 / 2–6 / 6–10 / 2–4 | 4–8 / 12–20 / 12–20 |
-| gpt-oss-20b-BF16 | 2–4 / 4–8 / 2–4 | 2–6 / 6–10 / 8–12 | 2–6 / 2–4 / 6–10 / 2–4 | 4–8 / 12–20 / 12–20 |
-| Qwen3-30B-A3B-Instruct-2507 | 2–4 / 4–8 / 2–4 | 2–4 / 6–10 / 8–12 | 2–6 / 2–6 / 6–10 / 2–4 | 4–8 / 12–20 / 20–28 |
-| Laguna-XS-2.1 | 2–4 / 2–6 / 2–6 | 2–10 / 2–10 / 2–10 | 2–6 / 2–4 / 2–6 / 2–6 | 4–12 / 4–12 / 4–12 |
-| granite-4.0-h-small | 2–4 / 2–4 / 2–4 | 2–10 / 2–10 / 2–10 | 2–4 / 2–4 / 2–4 / 2–4 | 4–8 / 4–8 / 4–8 |
-| granite-4.0-h-tiny | 4–8 / 8–12 / 8–12 | 2–10 / 2–10 / 2–10 | 8–12 / 4–8 / 8–12 / 6–10 | 20–28 / 28–36 / 28–36 |
-| LFM2.5-24B-A2B | 2–4 / n/c / n/c | 4–8 / n/c / n/c | 4–8 / 4–8 / n/c / n/c | 4–12 / n/c / n/c |
-| DeepSeek-Coder-V2-Lite-Instruct | 2–4 / 2–10 / 2–10 | 2–10 / 2–10 / 2–10 | 4–8 / 2–6 / 2–10 / 2–10 | 4–12 / 4–12 / 4–12 |
-| Qwen3.5-9B | 2–4 / 2–4 / 2–4 | 2–4 / 4–8 / 4–8 | 2–4 / 2–4 / 2–6 / 2–4 | 4–8 / 4–8 / 4–12 |
-| Phi-4-reasoning-plus | 2–4 / 2–4 / 2–4 | 2–10 / 2–10 / 2–10 | 2–4 / 2–4 / 2–4 / 2–4 | 4–8 / 4–8 / 4–8 |
-| Mistral-Small-3.1-24B-Instruct-2503 | 2–4 / 2–4 / 2–4 | 2–10 / 2–10 / 2–10 | 2–4 / 2–4 / 2–4 / 2–4 | 4–8 / 4–8 / 4–8 |
-| gemma-4-12B-it | 2–4 / 2–4 / 2–4 | 2–4 / 2–6 / 2–4 | 2–4 / 2–4 / 2–6 / 2–4 | 4–8 / 4–8 / 4–8 |
-| gemma-4-E2B-it | 6–10 / — / — | 2–10 / — / — | 8–12 / 8–12 / — / — | 32–40 / — / — |
-| gemma-4-E4B-it | 2–6 / — / — | 4–8 / — / — | 2–6 / 2–4 / — / — | 4–12 / — / — |
-| Muse-Glimmer-30B | 2–4 / 2–4 / 2–4 | 2–4 / 2–4 / 2–4 | 2–4 / 2–4 / 2–4 / 2–4 | 4–8 / 4–8 / 4–8 |
-| Qwen3.8-27B | 2–4 / 2–4 / 2–4 | 2–4 / 2–4 / 2–4 | 2–4 / 2–4 / 2–4 / 2–4 | 4–8 / 4–8 / 4–8 |
-| granite-4.2-8b | 2–4 / 2–10 / 2–10 | 2–4 / 2–10 / 2–10 | 2–4 / 2–4 / 2–10 / 2–10 | 4–8 / 4–12 / 4–12 |
-| Qwen3-VL-2B-Instruct | 2–10 / — / — | 2–10 / — / — | 2–4 / 2–6 / — / — | 12–20 / — / — |
-| Qwen3-VL-8B-Instruct | 2–10 / 2–10 / 2–10 | 2–10 / 2–10 / 2–10 | 2–4 / 2–4 / 2–4 / 2–4 | 4–8 / 4–8 / 4–8 |
+| Model | Turin SI pods<br>BF16 / DA8W8 / DA8W4 | Venice SI pods<br>BF16 / FP16 / DA8W8 / DA8W4 | Turin MI (4 x 32)<br>BF16 / DA8W8 / DA8W4 |
+|---|---|---|---|
+| Mixtral-8x7B-Instruct-v0.1 | 2–4 / 2–4 / 2–4 | 2–4 / 2–4 / 2–4 / 2–4 | 4–8 / 4–8 / 4–8 |
+| Qwen3.6-35B-A3B | 2–4 / 2–6 / 4–8 | 2–6 / 2–4 / 4–8 / 4–8 | 4–8 / 8–16 / 20–28 |
+| gemma-4-26B-A4B-it | 2–4 / 4–8 / 2–4 | 2–6 / 2–6 / 6–10 / 2–4 | 4–8 / 12–20 / 12–20 |
+| gpt-oss-20b-BF16 | 2–4 / 4–8 / 2–4 | 2–6 / 2–4 / 6–10 / 2–4 | 4–8 / 12–20 / 12–20 |
+| Qwen3-30B-A3B-Instruct-2507 | 2–4 / 4–8 / 2–4 | 2–6 / 2–6 / 6–10 / 2–4 | 4–8 / 12–20 / 20–28 |
+| Laguna-XS-2.1 | 2–4 / 2–6 / 2–6 | 2–6 / 2–4 / 2–6 / 2–6 | 4–12 / 4–12 / 4–12 |
+| granite-4.0-h-small | 2–4 / 2–4 / 2–4 | 2–4 / 2–4 / 2–4 / 2–4 | 4–8 / 4–8 / 4–8 |
+| granite-4.0-h-tiny | 4–8 / 8–12 / 8–12 | 8–12 / 4–8 / 8–12 / 6–10 | 20–28 / 28–36 / 28–36 |
+| LFM2.5-24B-A2B | 2–4 / n/c / n/c | 4–8 / 4–8 / n/c / n/c | 4–12 / n/c / n/c |
+| DeepSeek-Coder-V2-Lite-Instruct | 2–4 / 2–10 / 2–10 | 4–8 / 2–6 / 2–10 / 2–10 | 4–12 / 4–12 / 4–12 |
+| Qwen3.5-9B | 2–4 / 2–4 / 2–4 | 2–4 / 2–4 / 2–6 / 2–4 | 4–8 / 4–8 / 4–12 |
+| Phi-4-reasoning-plus | 2–4 / 2–4 / 2–4 | 2–4 / 2–4 / 2–4 / 2–4 | 4–8 / 4–8 / 4–8 |
+| Mistral-Small-3.1-24B-Instruct-2503 | 2–4 / 2–4 / 2–4 | 2–4 / 2–4 / 2–4 / 2–4 | 4–8 / 4–8 / 4–8 |
+| gemma-4-12B-it | 2–4 / 2–4 / 2–4 | 2–4 / 2–4 / 2–6 / 2–4 | 4–8 / 4–8 / 4–8 |
+| gemma-4-E2B-it | 6–10 / — / — | 8–12 / 8–12 / — / — | 32–40 / — / — |
+| gemma-4-E4B-it | 2–6 / — / — | 2–6 / 2–4 / — / — | 4–12 / — / — |
+| Muse-Glimmer-30B | 2–4 / 2–4 / 2–4 | 2–4 / 2–4 / 2–4 / 2–4 | 4–8 / 4–8 / 4–8 |
+| Qwen3.8-27B | 2–4 / 2–4 / 2–4 | 2–4 / 2–4 / 2–4 / 2–4 | 4–8 / 4–8 / 4–8 |
+| granite-4.2-8b | 2–4 / 2–10 / 2–10 | 2–4 / 2–4 / 2–10 / 2–10 | 4–8 / 4–12 / 4–12 |
+| Qwen3-VL-2B-Instruct | 2–10 / — / — | 2–4 / 2–6 / — / — | 12–20 / — / — |
+| Qwen3-VL-8B-Instruct | 2–10 / 2–10 / 2–10 | 2–4 / 2–4 / 2–4 / 2–4 | 4–8 / 4–8 / 4–8 |
 
 `—`: the precision is not run for the model on that machine (no FP16 on Turin).
 `n/c`: the matrix lists the precision but links no checkpoint for it yet.
@@ -620,13 +645,35 @@ real-time SLA).
 ### Real-time windows
 
 Each level runs for its own window (`GUIDELLM_MAX_SECONDS`, one value or a
-`<rate>:<seconds>` map):
+`<rate>:<seconds>` map). Rates the map leaves out get
+`GUIDELLM_MAX_SECONDS_DEFAULT`, which is 300 s unless set, so set it to the
+setup's window when the map lists only the exceptions.
 
 | Setup | Window per level |
 |---|---|
-| Turin SI pods, Turin SI AWS, Venice SI pods | 300 s |
+| Turin SI pods, Venice SI pods | 360 s; Turin SI pods exceptions below |
 | Turin MI | 360 s; BF16 exceptions below |
 | Venice MI | no runs yet; start with the Turin MI windows |
+
+Turin SI pods exceptions:
+
+| Precision | Model | Window |
+|---|---|---|
+| BF16 | Mixtral-8x7B-Instruct-v0.1 | 450 s at 2 |
+| BF16 | gemma-4-26B-A4B-it | 480 s at 4 |
+| BF16 | granite-4.0-h-small | 450 s at 2, 420 s at 4 |
+| BF16 | Phi-4-reasoning-plus | 450 s at 2 |
+| BF16 | gemma-4-12B-it | 390 s at 2, 420 s at 4 |
+| BF16 | Qwen3-VL-2B-Instruct | 450 s at 6 |
+| BF16 | Qwen3-VL-8B-Instruct | 420 s at 6, 450 s at 8 and 10 |
+| DA8W8 | Mistral-Small-3.1-24B-Instruct-2503 | 480 s at 2, 390 s at 4 |
+| DA8W8 | Muse-Glimmer-30B | 450 s at 2 |
+| DA8W8 | Qwen3.8-27B | 390 s at 4 |
+| DA8W8 | granite-4.2-8b | 480 s at 10 |
+| DA8W4 | Qwen3.6-35B-A3B | 480 s at 6 |
+| W4A16 | Muse-Glimmer-30B | 420 s at 2 |
+| W4A16 | granite-4.2-8b | 450 s at 8, 480 s at 10 |
+| W4A16 | Qwen3-VL-8B-Instruct | 480 s at 8, 420 s at 10 |
 
 Turin MI BF16 exceptions: Muse-Glimmer-30B and Qwen3.8-27B 600 s at 4 and 8,
 Mistral-Small-3.1-24B-Instruct-2503 540 s at 4 and 8, Mixtral-8x7B-Instruct-v0.1
@@ -637,8 +684,12 @@ The other variables are those of [LLM runs](#llm-runs) and
 
 ```bash
 # Turin SI, gemma-4-26B-A4B-it DA8W8: levels 4, 6, 8
-DTYPE="" GUIDELLM_RATES="[4,6,8]" GUIDELLM_MAX_SECONDS=300 \
+DTYPE="" GUIDELLM_RATES="[4,6,8]" GUIDELLM_MAX_SECONDS=360 \
     ./run_sweep.sh --quant -w chat --no-mem-limit -m "amd/gemma-4-26B-A4B-it-w8a8-llmcompressor | gemma-26b-w8a8"
+
+# Turin SI pods, granite-4.2-8b DA8W8: levels 2-10, 480 s at 10
+DTYPE="" GUIDELLM_RATES="[2,4,6,8,10]" GUIDELLM_MAX_SECONDS="10:480" GUIDELLM_MAX_SECONDS_DEFAULT=360 \
+    ./run_sweep.sh --quant -w chat --no-mem-limit -m "amd/granite-4.2-8b-w8a8-llmcompressor | granite42-8b-w8a8"
 
 # Turin MI, Muse-Glimmer-30B BF16: levels 4, 8
 NUM_INSTANCES=4 GUIDELLM_RATES="[4,8]" GUIDELLM_MAX_SECONDS="4:600,8:600" \

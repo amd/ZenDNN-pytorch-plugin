@@ -177,6 +177,37 @@ dashboard and every extract script read it unchanged. Needs GuideLLM v0.7+.
 See [SKILL.md](SKILL.md#stage-5-load-parameters) for how to size the windows and
 what the merge guarantees for result collection.
 
+#### Real-time levels and the window
+
+At the low concurrency of a real-time level, the streams finish their requests
+in rounds. GuideLLM stops at its first request event after the window and
+cancels the requests still in flight, and its `successful` output tok/s leaves
+those out. A round that ends just before or just after the window therefore
+moves in or out of that figure, and a speed change of a few percent can move it
+by 20-30%. The real-time windows in
+[RECOMMENDED_SETTINGS.md](RECOMMENDED_SETTINGS.md#real-time-windows) keep the
+stop away from the round ends where the runs allow it; the Turin SI pods ones
+come from the 12 and 19 Dec 2026 weekly runs and the 15-17 Dec 2026 nightly runs
+on the pods. Many levels still move by about one round (5-25%) at any window up
+to 600 s, so compare runs on GuideLLM's `total` output tok/s, which also counts
+the tokens of the cancelled requests and is the perf dashboard's figure, not on
+`successful` alone.
+
+#### BatchMode rounds and the window
+
+At 32 requests in flight, the BatchMode requests (1024 tokens in and out) start
+and finish together, in rounds. No request starts or finishes between a round's
+first tokens and its end, so GuideLLM stops at the end of the round in progress
+when the window ends, and cancels that round's requests a few tokens before
+they finish: `total` output tok/s counts their tokens, `successful` does not.
+The window therefore sets how many rounds a run has, and a window close to a
+round end lets a speed change of a few percent add or drop a whole round. The
+shared BatchMode windows end 2.8-3.0 rounds into many runs on the Turin SI
+pods, so the pods have their own windows in
+[RECOMMENDED_SETTINGS.md](RECOMMENDED_SETTINGS.md#batchmode-windows). Each ends
+in the middle of the round in which the run ended in the 19 Dec 2026 weekly, so
+a run keeps its length.
+
 #### Running normal vs quantized models
 
 Two CLI flags on `run_sweep.sh` control quantization handling. They only affect
