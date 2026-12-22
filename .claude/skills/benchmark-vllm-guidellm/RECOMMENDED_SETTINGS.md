@@ -574,6 +574,9 @@ Turin SI pods: use the windows below; an empty cell keeps the table's window,
 and W4A16 takes the DA8W4 window unless its column gives one. They end in the
 middle of a round of 32 requests on the pods, see
 [BatchMode rounds and the window](README.md#batchmode-rounds-and-the-window).
+W4A16 requests on gemma-4-12B-it and Muse-Glimmer-30B take more than twice as
+long as DA8W4 ones, so the DA8W4 windows end near a round end for them; they
+keep the windows they had before, which end well inside a round.
 
 | Model | BF16 (s) | DA8W8 (s) | DA8W4 (s) | W4A16 (s) |
 |---|---|---|---|---|
@@ -584,10 +587,10 @@ middle of a round of 32 requests on the pods, see
 | Qwen3.5-9B | 840 | 630 | 390 | 420 |
 | Phi-4-reasoning-plus | | 720 | 870 | |
 | Mistral-Small-3.1-24B-Instruct-2503 | 1560 | 900 | 1020 | |
-| gemma-4-12B-it | 1080 | 750 | 930 | |
+| gemma-4-12B-it | 1080 | 750 | 930 | 840 |
 | gemma-4-E2B-it | 420 | | | |
 | gemma-4-E4B-it | 540 | | | |
-| Muse-Glimmer-30B | | 1200 | 990 | |
+| Muse-Glimmer-30B | | 1200 | 990 | 1200 |
 | Qwen3.8-27B | 1860 | 1320 | 1320 | |
 | granite-4.2-8b | 690 | 450 | | |
 | Qwen3-VL-2B-Instruct | 540 | | | |

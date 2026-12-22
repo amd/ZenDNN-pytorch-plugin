@@ -66,8 +66,9 @@ CPU affinity needs no cgroup: a process may restrict itself, and its children,
 to cores it already owns. So on a pod the patched scripts switch to
 `--no-limits` by themselves and pin every container by affinity. vLLM starts
 under `taskset -c <its cores>`, `start.sh` pins NGINX's processes, GuideLLM
-starts under `taskset -c <GUIDELLM_CPUS>`, and the launcher pins itself to the
-GuideLLM and NGINX cores so podman's helpers stay off vLLM's. Memory needs no
+and the `-w embedding` client (`vllm bench serve`) start under
+`taskset -c <GUIDELLM_CPUS>`, and the launcher pins itself to the GuideLLM and
+NGINX cores so podman's helpers stay off vLLM's. Memory needs no
 pinning: the pod's own cgroup already keeps every allocation on its node.
 `--no-limits` also drops vLLM's `cap_add: SYS_NICE` and `seccomp=unconfined`,
 as it does in the original skill, so vLLM cannot set its own NUMA memory policy
@@ -246,10 +247,10 @@ one left in the shared checkout by a bare-metal run or by another pod.
 
 | Patch | File | Change |
 |-------|------|--------|
-| `scripts-pod.patch` | `run_sweep.sh` | `--pod`; the pod layout, checks and pre-flight block above; automatic `--no-limits` when the pod cannot create cgroups; the launcher pins itself to the GuideLLM and NGINX cores; the audio playbook gets `guidellm_cpus`, `guidellm_numa_node` and `guidellm_no_cgroup_limits` like the LLM one |
+| `scripts-pod.patch` | `run_sweep.sh` | `--pod`; the pod layout, checks and pre-flight block above; automatic `--no-limits` when the pod cannot create cgroups; the launcher pins itself to the GuideLLM and NGINX cores; under `--no-limits` the `-w embedding` client runs as `taskset -c $EMBEDDING_BENCH_CPUS vllm` (passed to Ansible as JSON, since it has spaces); the audio playbook gets `guidellm_cpus`, `guidellm_numa_node` and `guidellm_no_cgroup_limits` like the LLM one |
 | | `generate-config.sh` | under `--no-limits`: each vLLM instance and the LMCache server start under `taskset -c <their cores>`, every container records its cores as `x-cpu-affinity`, and `shm_size` stays on vLLM and on a pickle-mode LMCache server (a tmpfs, not a cgroup limit; vLLM 0.34 fails with podman's 64 MB default); refuses vLLM, NGINX or LMCache cores outside the pod |
 | | `start.sh` | automatic `--no-limits` on a pod that cannot create cgroups; regenerates a compose it would reuse when that compose does not pin to the pod's cores; pins NGINX's processes (its image has no `taskset`) and re-checks every container thread once the endpoint serves |
-| `vllm-cpu-perf-eval-pod.patch` | `roles/benchmark_guidellm` | under `--no-limits`, GuideLLM 0.7 and later starts under `taskset -c $GUIDELLM_CPUS`; `PYTHON_CPU_COUNT=8` when GuideLLM's CPU set has fewer than 8 CPUs (an unset `GUIDELLM_CPUS` leaves it alone) |
+| `vllm-cpu-perf-eval-pod.patch` | `roles/benchmark_guidellm` | under `--no-limits`, GuideLLM 0.7 and later starts under `taskset -c $GUIDELLM_CPUS`; `PYTHON_CPU_COUNT=8` when GuideLLM's CPU set has fewer than 8 CPUs (an unset `GUIDELLM_CPUS` leaves it alone); with `HF_CACHE_DIR` set, `HF_MODULES_CACHE=/tmp/hf_modules`, because the shared cache is mounted read-only and a tokenizer with remote code (DeepSeek-Coder-V2-Lite) otherwise fails to load |
 | `audio-model-pod.patch` | `roles/benchmark_guidellm_audio` | the same `taskset` and `PYTHON_CPU_COUNT`, no cpuset under `--no-limits`; `k8s-file` log driver; the dataset cache directory chmod'ed without recursing |
 
 `PYTHON_CPU_COUNT`: GuideLLM runs on Python 3.13, which sizes asyncio's default
@@ -328,9 +329,6 @@ unpinned. The instance's log, saved as
   `--subuid`. With a range, vLLM runs as the image's user instead, a different
   host uid, and writes to the NFS model cache as that uid, which has not been
   tested. Set `FORCE_ROOT_USER=1` to keep container root.
-- **`-w embedding` is not pinned.** Its `vllm bench serve` client gets
-  GuideLLM's core, but only as a podman cpuset (`EMBEDDING_BENCH_CPUS`), which
-  the dev pods ignore, so it can run on vLLM's cores; the pre-flight warns.
 - **`podman exec` is not pinned.** A process started with `podman exec` (the
   `start.sh` health probes, a shell you open) is a child of conmon, not of the
   container, so `start.sh` neither counts nor pins it. It runs on the cores of

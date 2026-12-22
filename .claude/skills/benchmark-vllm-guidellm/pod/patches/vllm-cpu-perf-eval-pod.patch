@@ -1,8 +1,24 @@
 diff --git a/automation/test-execution/ansible/roles/benchmark_guidellm/tasks/main.yml b/automation/test-execution/ansible/roles/benchmark_guidellm/tasks/main.yml
-index 1a7d52f..0865a7e 100644
+index 1a7d52f..63b3c61 100644
 --- a/automation/test-execution/ansible/roles/benchmark_guidellm/tasks/main.yml
 +++ b/automation/test-execution/ansible/roles/benchmark_guidellm/tasks/main.yml
-@@ -511,6 +511,35 @@
+@@ -354,11 +354,14 @@
+ 
+ # With the vLLM instances' shared HF cache mounted, load the tokenizer from it
+ # offline: gated models then need no token and offline hosts need no network.
++# The mount is read-only, so a tokenizer's remote code (trust_remote_code, e.g.
++# DeepSeek-Coder-V2-Lite) is cached in the container instead of $HF_HOME/modules.
+ - name: Build GuideLLM container HF cache environment
+   ansible.builtin.set_fact:
+     guidellm_hf_env: >-
+       {{
+-        {'HF_HOME': '/home/guidellm/.cache/huggingface', 'HF_HUB_OFFLINE': '1'}
++        {'HF_HOME': '/home/guidellm/.cache/huggingface', 'HF_HUB_OFFLINE': '1',
++         'HF_MODULES_CACHE': '/tmp/hf_modules'}
+         if lookup('env', 'HF_CACHE_DIR') | length > 0 else {}
+       }}
+   when: use_guidellm_container | bool
+@@ -511,6 +514,35 @@
      - use_guidellm_container | bool
      - guidellm_semver is version('0.7', '>=')
  
@@ -38,7 +54,7 @@ index 1a7d52f..0865a7e 100644
  # A stale container of this name (left by an earlier aborted workload) makes
  # podman reuse or clash with it. The name has no run-id, so it recurs across
  # models and workloads.
-@@ -541,6 +570,9 @@
+@@ -541,6 +573,9 @@
          network: host
          cpuset_cpus: "{{ omit if (ansible_facts['system'] == 'Darwin' or (guidellm_no_cgroup_limits | default(false) | bool)) else guidellm_cfg.cpuset_cpus }}"
          cpuset_mems: "{{ omit if (ansible_facts['system'] == 'Darwin' or (guidellm_no_cgroup_limits | default(false) | bool)) else guidellm_cfg.cpuset_mems }}"

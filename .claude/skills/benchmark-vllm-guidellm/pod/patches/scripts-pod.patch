@@ -140,7 +140,7 @@ index 52fa3aa4..0315b33e 100755
 +    echo "  (--no-limits: cores pinned by CPU affinity, not cgroups; memory not pinned)"
 +fi
 diff --git a/scripts/run_sweep.sh b/scripts/run_sweep.sh
-index 206ebd9e..03ef4bb4 100755
+index 206ebd9e..0ad30cf7 100755
 --- a/scripts/run_sweep.sh
 +++ b/scripts/run_sweep.sh
 @@ -34,6 +34,8 @@ CLI_VARIANT=""
@@ -287,7 +287,7 @@ index 206ebd9e..03ef4bb4 100755
  export NUM_INSTANCES
  export CORES_PER_INSTANCE="${CORES_PER_INSTANCE:-32}"
  export VLLM_START_CORE="${VLLM_START_CORE:-32}"
-@@ -862,6 +944,185 @@ export DUT_HOSTNAME="${DUT_HOSTNAME:-localhost}"
+@@ -862,6 +944,187 @@ export DUT_HOSTNAME="${DUT_HOSTNAME:-localhost}"
  export ANSIBLE_SSH_USER="${ANSIBLE_SSH_USER:-$(whoami)}"
  export ANSIBLE_SSH_KEY="${ANSIBLE_SSH_KEY:-$HOME/.ssh/id_rsa}"
  
@@ -464,16 +464,18 @@ index 206ebd9e..03ef4bb4 100755
 +        fi
 +    fi
 +
-+    # The embedding client has no affinity fallback, only a podman cpuset.
-+    if $IS_EMBEDDING && [[ "$CLI_NO_LIMITS" == "true" ]]; then
-+        POD_WARNINGS+=("-w embedding: 'vllm bench serve' is pinned only by a podman cpuset (EMBEDDING_BENCH_CPUS), which this pod ignores; it can run on any of the pod's cores, vLLM's included")
++    # podman drops the embedding client's cpuset as well, and crun then gives
++    # the container every core of the pod, vLLM's included. Pin 'vllm bench
++    # serve' by affinity instead; it runs off the vLLM image, which has taskset.
++    if $IS_EMBEDDING && [[ "$CLI_NO_LIMITS" == "true" && -n "$EMBEDDING_BENCH_CPUS" ]]; then
++        EMBEDDING_BENCH_BINARY="taskset -c $EMBEDDING_BENCH_CPUS $EMBEDDING_BENCH_BINARY"
 +    fi
 +fi
 +
  # HF_TOKEN is only needed for gated models (e.g. Llama); public models and a
  # pre-populated offline cache work without one. Prompt on a TTY, otherwise
  # continue anonymously. Never fall back to a placeholder token: HuggingFace
-@@ -1354,8 +1615,9 @@ run_one() {
+@@ -1354,8 +1617,9 @@ run_one() {
          start_args+=(--no-limits)
      fi
  
@@ -485,7 +487,7 @@ index 206ebd9e..03ef4bb4 100755
      local ansible_prefix=()
      if [[ "$CLI_NO_LIMITS" == "true" && -n "$GUIDELLM_CPUS" ]]; then
          ansible_prefix=(taskset -c "$GUIDELLM_CPUS")
-@@ -1387,6 +1649,8 @@ run_one() {
+@@ -1387,6 +1651,8 @@ run_one() {
          -e "requested_cores=$CORES_PER_INSTANCE" \\
          -e "vllm_port=$NGINX_PORT" \\
          -e '{"vllm_endpoint":{"mode":"external","external":{"url":"http://localhost:$NGINX_PORT"}}}' \\
@@ -494,7 +496,16 @@ index 206ebd9e..03ef4bb4 100755
          ${AUDIO_NUM_FILES:+-e \"audio_num_files=$AUDIO_NUM_FILES\" }-e "audio_p95_target=$AUDIO_P95_TARGET" \\
          -e "vllm_audio_deps_bundled=true"
  EOF
-@@ -1515,6 +1779,10 @@ EOF
+@@ -1404,7 +1670,7 @@ EOF
+         -e "test_name=$test_name" \\
+         -e "requested_cores=$CORES_PER_INSTANCE" \\
+         ${EMBEDDING_NUM_PROMPTS:+-e \"num_prompts=$EMBEDDING_NUM_PROMPTS\" }-e "embedding_baseline_max_concurrency=$EMBEDDING_BASELINE_MAX_CONCURRENCY" ${EMBEDDING_CONC_JSON:+-e '{\"concurrency_levels\":[$EMBEDDING_CONC_JSON]}' }${EMBEDDING_INPUT_LEN:+-e \"embedding_random_input_len=$EMBEDDING_INPUT_LEN\" }\\
+-        -e "vllm_bench_binary=$EMBEDDING_BENCH_BINARY" \\
++        -e '{"vllm_bench_binary":"$EMBEDDING_BENCH_BINARY"}' \\
+         ${EMBEDDING_BENCH_CPUS:+-e \"vllm_bench_cpus=$EMBEDDING_BENCH_CPUS\" }${EMBEDDING_BENCH_NUMA:+-e \"vllm_bench_numa_node=$EMBEDDING_BENCH_NUMA\" }\\
+         -e '{"health_check":{"timeout":600,"interval":5}}'
+ EOF
+@@ -1515,6 +1781,10 @@ EOF
      if [[ -n "$AUDIO_NUM_FILES" ]]; then
          audio_extra_args+=(-e "audio_num_files=$AUDIO_NUM_FILES")
      fi
@@ -505,7 +516,7 @@ index 206ebd9e..03ef4bb4 100755
  
      # Optional vllm-bench overrides (embedding path). num_prompts is only passed
      # when EMBEDDING_NUM_PROMPTS is set; otherwise the repo default applies (an
-@@ -1585,6 +1853,7 @@ EOF
+@@ -1585,6 +1855,7 @@ EOF
                      -e "requested_cores=$CORES_PER_INSTANCE" \
                      -e "vllm_port=$NGINX_PORT" \
                      -e "{\"vllm_endpoint\":{\"mode\":\"external\",\"external\":{\"url\":\"http://localhost:$NGINX_PORT\"}}}" \
@@ -513,7 +524,16 @@ index 206ebd9e..03ef4bb4 100755
                      "${audio_extra_args[@]}" \
                      -e "audio_p95_target=$AUDIO_P95_TARGET" \
                      -e "vllm_audio_deps_bundled=true" \
-@@ -1800,6 +2069,62 @@ else
+@@ -1614,7 +1885,7 @@ EOF
+                     -e "test_name=$test_name" \
+                     -e "requested_cores=$CORES_PER_INSTANCE" \
+                     -e "embedding_baseline_max_concurrency=$EMBEDDING_BASELINE_MAX_CONCURRENCY" \
+-                    -e "vllm_bench_binary=$EMBEDDING_BENCH_BINARY" \
++                    -e "{\"vllm_bench_binary\":\"$EMBEDDING_BENCH_BINARY\"}" \
+                     "${embedding_extra_args[@]}" \
+                     -e '{"health_check":{"timeout":600,"interval":5}}' \
+                     >> "$wl_log" 2>&1; then
+@@ -1800,6 +2071,62 @@ else
      echo "  [INFO] --quant OFF    : base image"
  fi
  
@@ -576,7 +596,7 @@ index 206ebd9e..03ef4bb4 100755
  # A per-rate window needs the harness to give each rate its own output name,
  # which it takes from guidellm_output_suffix. A checkout without that support
  # writes plain benchmarks.json for every rate into the one run directory the
-@@ -2002,7 +2327,7 @@ done
+@@ -2002,7 +2329,7 @@ done
  
  if ! $preflight_ok; then
      echo ""
@@ -585,7 +605,7 @@ index 206ebd9e..03ef4bb4 100755
      exit 1
  fi
  
-@@ -2048,6 +2373,11 @@ echo "  MaxCtxLen: $VLLM_MAX_MODEL_LEN ($MAX_MODEL_LEN_SOURCE)"
+@@ -2048,6 +2375,11 @@ echo "  MaxCtxLen: $VLLM_MAX_MODEL_LEN ($MAX_MODEL_LEN_SOURCE)"
  if $IS_VISION; then
      echo "  MaxImages: $VISION_LIMIT_MM_PER_PROMPT per request"
  fi
