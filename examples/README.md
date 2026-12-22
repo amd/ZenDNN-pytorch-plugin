@@ -45,8 +45,8 @@ python bf16_llm_example.py
 ```
 
 ### Requirements
-- PyTorch 2.15.0 (recommended), 2.14.1, or 2.14.0 (minimum)
-- zentorch (recommended version- 2.15.0.2)
+- PyTorch 2.14.x. vLLM 0.33 to 0.35 installs torch 2.14.0, and the zentorch vLLM plugin accepts only 2.14.x.
+- zentorch 2.14.x, matching that PyTorch
 - vLLM
 - transformers (recommended version > 5.0.0)
 

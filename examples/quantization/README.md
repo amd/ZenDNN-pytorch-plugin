@@ -52,8 +52,8 @@ Post-training quantization (PTQ) for DLRMv2 using the PyTorch 2 Export (PT2E) fr
 
 ## Requirements
 
-- PyTorch 2.15.0 (recommended), 2.14.1, or 2.14.0 (minimum)
-- zentorch (recommended version- 2.15.0.2)
+- vLLM examples: PyTorch 2.14.x and the matching zentorch 2.14.x. vLLM 0.33 to 0.35 installs torch 2.14.0. The plugin accepts only PyTorch 2.14.x.
+- DLRM-v2 example: PyTorch 2.16.0 (recommended), 2.15.0, 2.14.1, or 2.14.0 (minimum), with the matching zentorch
 - vLLM
 - TorchAO (recommended version- 0.17.0) — DLRM-v2 example only
 - transformers (recommended version > 5.0.0)

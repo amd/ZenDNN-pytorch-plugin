@@ -50,12 +50,12 @@ current_branch() {
 # Primary (recommended) PyTorch CPU version pinned for the current branch.
 # See README.md for the authoritative PyTorch/Python compatibility matrix.
 detect_pytorch_version() {
-    echo "2.15.0"
+    echo "2.16.0"
 }
 
 # Additional supported PyTorch versions (space-separated) for the current branch.
 detect_pytorch_alternates() {
-    echo "2.14.1 2.14.0"
+    echo "2.15.0 2.14.1 2.14.0"
 }
 
 # Name of the active Python environment (empty if none).

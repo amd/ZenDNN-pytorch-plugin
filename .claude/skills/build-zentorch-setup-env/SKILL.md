@@ -101,9 +101,9 @@ version.
 .claude/skills/build-zentorch-setup-env/scripts/install_pytorch.sh --force  # reinstall unconditionally
 ```
 
-| Branch          | Primary PyTorch (recommended) | Alternates                       |
-|-----------------|-------------------------------|----------------------------------|
-| `main`/`master` | 2.15.0                        | 2.14.1, 2.14.0 (minimum) |
+| Branch          | Primary PyTorch (recommended) | Alternates                               |
+|-----------------|-------------------------------|------------------------------------------|
+| `main`/`master` | 2.16.0                        | 2.15.0, 2.14.1, 2.14.0 (minimum)         |
 
 > See [README.md](../../../README.md) for the authoritative PyTorch/Python
 > compatibility matrix. Use Python 3.12 by default.
