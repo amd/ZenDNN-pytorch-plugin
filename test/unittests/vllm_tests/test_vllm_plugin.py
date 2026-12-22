@@ -437,7 +437,6 @@ class TestFusedMLPPatch(unittest.TestCase):
     def test_fused_forward_da8w4(self):
         import os
 
-        from zentorch._C import clear_weight_cache
         from zentorch.vllm import _fused_mlp_patch as fmp
 
         hidden, intermediate, tokens = 128, 64, 4
@@ -475,7 +474,7 @@ class TestFusedMLPPatch(unittest.TestCase):
                 ),
                 torch.no_grad(),
             ):
-                clear_weight_cache()
+                torch.ops.zentorch.zentorch_clear_weight_cache()
                 mlp = make_mlp(group_size)
                 ref = linear_forward(make_mlp(group_size), x)
                 fmp.dispatch_cpu_fused_mlp(mlp, mlp.act_fn, remove_weights=True)

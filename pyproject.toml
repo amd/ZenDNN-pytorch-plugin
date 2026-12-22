@@ -1,3 +1,3 @@
 [build-system]
-requires = ['torch', 'numpy']
+requires = ['torch', 'numpy', 'torch-abi-audit==0.0.1; python_version >= "3.11"']
 build-backend = "setuptools.build_meta"

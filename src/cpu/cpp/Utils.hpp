@@ -6,41 +6,95 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <map>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
 #include <cpuinfo.h>
 #include <torch/all.h>
+#include <torch/csrc/inductor/aoti_torch/c/shim.h>
 #include <torch/csrc/stable/tensor.h>
 
 #define ZENTORCH_CHECK(condition, ...) STD_TORCH_CHECK(condition, ##__VA_ARGS__)
 
-// at::RecordFunction is an ATen symbol with no stable-ABI equivalent, so the
-// portable build drops the profiler scopes rather than linking against it.
-#ifdef ZENTORCH_STABLE_ABI_LIB
-#define ZENTORCH_RECORD_SCOPE(name) ((void)0)
-#else
-#include <ATen/record_function.h>
+// Profiler scope for the rest of the enclosing block. at::RecordFunction is not
+// part of the stable ABI, so this goes through the C shim's
+// aoti_record_function_start / aoti_record_function_end instead.
+#define ZENTORCH_RECORD_SCOPE_CAT_(a, b) a##b
+#define ZENTORCH_RECORD_SCOPE_CAT(a, b) ZENTORCH_RECORD_SCOPE_CAT_(a, b)
 #define ZENTORCH_RECORD_SCOPE(name)                                            \
-  RECORD_FUNCTION(name, c10::ArrayRef<c10::IValue>({}))
-#endif
+  ::zentorch::RecordScope ZENTORCH_RECORD_SCOPE_CAT(zentorch_scope_,           \
+                                                    __LINE__)(name)
 
-// LOG() builds a c10::MessageLogger and formats every operand before c10
-// checks the runtime level, so check that level first. The portable build
-// keeps plain LOG() to avoid importing another libc10 symbol, and glog builds
-// have no c10::GLOG_* constants.
-#if defined(ZENTORCH_STABLE_ABI_LIB) || defined(C10_USE_GLOG)
-#define ZENTORCH_LOG(n) LOG(n)
-#else
-#define ZENTORCH_LOG(n) LOG_IF(n, ::c10::GLOG_##n >= FLAGS_caffe2_log_level)
-#endif
+// c10's LOG() is backed by c10::MessageLogger, which is not part of the stable
+// ABI. ZENTORCH_LOG is a header-only replacement. The level is read from
+// TORCH_CPP_LOG_LEVEL, the variable c10 reads, and is checked before the
+// message is built, so nothing is formatted when the level is off.
+#define ZENTORCH_LOG(n)                                                        \
+  if (::zentorch::kLog##n < ::zentorch::cpp_log_level()) {                     \
+  } else                                                                       \
+    ::zentorch::LogMessage(#n, __FILE__, __LINE__).stream()
 
 namespace zentorch {
+
+constexpr int kLogINFO = 0;
+constexpr int kLogWARNING = 1;
+constexpr int kLogERROR = 2;
+
+inline int cpp_log_level() {
+  static const int level = [] {
+    const char *env = std::getenv("TORCH_CPP_LOG_LEVEL");
+    std::string value = env ? env : "";
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char c) { return std::toupper(c); });
+    if (value == "0" || value == "INFO")
+      return kLogINFO;
+    if (value == "2" || value == "ERROR")
+      return kLogERROR;
+    if (value == "3" || value == "FATAL")
+      return kLogERROR + 1;
+    return kLogWARNING;
+  }();
+  return level;
+}
+
+class LogMessage {
+public:
+  LogMessage(const char *level, const char *file, int line) {
+    stream_ << "[" << level << " " << file << ":" << line << "] ";
+  }
+  ~LogMessage() {
+    stream_ << "\n";
+    std::cerr << stream_.str();
+  }
+  std::ostream &stream() { return stream_; }
+
+private:
+  std::ostringstream stream_;
+};
+
+class RecordScope {
+public:
+  explicit RecordScope(const char *name) {
+    aoti_record_function_start(name, nullptr, nullptr, 0, &handle_);
+  }
+  ~RecordScope() {
+    if (handle_ != nullptr)
+      aoti_record_function_end(handle_);
+  }
+  RecordScope(const RecordScope &) = delete;
+  RecordScope &operator=(const RecordScope &) = delete;
+
+private:
+  AtenRecordFunctionHandle handle_ = nullptr;
+};
 
 // An optional tensor argument is present when the caller passed a defined
 // tensor.

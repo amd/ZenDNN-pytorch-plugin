@@ -21,15 +21,15 @@ void zendnnl_embedding_impl(const torch::stable::Tensor &weight,
                             int64_t padding_idx, bool scale_grad_by_freq,
                             bool sparse, std::string zentorch_op_name,
                             torch::stable::Tensor &output) {
-  LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
-            << "Executing function: " << __FUNCTION__;
+  ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
+                     << "Executing function: " << __FUNCTION__;
 
   zen_embedding_weight_check(weight);
   check_embedding_out_tensor(weight, indices, output);
 
-  LOG(INFO) << "Embedding matrix dimensions: " << weight.size(0) << "x"
-            << weight.size(1);
-  LOG(INFO) << "Number of indices: " << indices.size(0);
+  ZENTORCH_LOG(INFO) << "Embedding matrix dimensions: " << weight.size(0) << "x"
+                     << weight.size(1);
+  ZENTORCH_LOG(INFO) << "Number of indices: " << indices.size(0);
 
   tensor_t table = tensor_t();
   set_zendnnl_tensor_attributes(weight, table, "table");
@@ -51,13 +51,13 @@ void zendnnl_embedding_impl(const torch::stable::Tensor &weight,
                                     embedding_context, indices_tensor,
                                     output_tensor);
 
-  LOG(INFO) << "Embedding compute in progress...";
+  ZENTORCH_LOG(INFO) << "Embedding compute in progress...";
   status_t status = embedding_operator.execute();
 
   ZENTORCH_CHECK(status == status_t::success, "operator ",
                  embedding_operator.get_name(), " execution failed.");
 
-  LOG(INFO) << "Finished executing: " << __FUNCTION__ << "!\n";
+  ZENTORCH_LOG(INFO) << "Finished executing: " << __FUNCTION__ << "!\n";
 }
 
 torch::stable::Tensor zentorch_embedding(const torch::stable::Tensor &weight,
@@ -80,12 +80,12 @@ zendnnl_group_embedding_impl(const std::vector<torch::stable::Tensor> &weight,
                              const std::vector<int64_t> &sparse,
                              std::string zentorch_op_name) {
 
-  LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
-            << "Executing function: " << __FUNCTION__;
+  ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
+                     << "Executing function: " << __FUNCTION__;
   const int num_embedding_ops = static_cast<int>(weight.size());
   std::vector<torch::stable::Tensor> output(num_embedding_ops);
 
-  LOG(INFO) << "GroupEmbedding compute in progress...";
+  ZENTORCH_LOG(INFO) << "GroupEmbedding compute in progress...";
 
   // TODO
   // As soon as the support for optimized kernel is added at the library side,
@@ -100,7 +100,7 @@ zendnnl_group_embedding_impl(const std::vector<torch::stable::Tensor> &weight,
         }
       });
 
-  LOG(INFO) << "Finished executing: " << __FUNCTION__ << "!\n";
+  ZENTORCH_LOG(INFO) << "Finished executing: " << __FUNCTION__ << "!\n";
 
   return output;
 }

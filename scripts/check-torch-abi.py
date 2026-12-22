@@ -5,19 +5,19 @@
 
 """Fail the build when a portable library imports an unstable ATen symbol.
 
-libzentorch_stable.so exists so its ops survive a PyTorch minor upgrade that
-libzentorch.so cannot. An `at::` or `c10::` symbol in it silently voids that:
+libzentorch.so is stable-ABI only so that its ops survive a PyTorch minor
+upgrade. An `at::` or `c10::` symbol in it silently voids that:
 the reference resolves at load time out of the libtorch_cpu.so this library
 already links, so the build succeeds and the wheel ships, and the failure only
 appears on the torch version the library was supposed to tolerate.
 
 Nothing else catches this. A shared object may leave symbols undefined, so the
-linker has no objection, and the source list in cmake/modules/StableAbiLibs.cmake
-is a glob - a newly added .cpp is compiled in without anyone opting it in.
+linker has no objection, and the source list in CMakeLists.txt is a glob - a
+newly added .cpp is compiled in without anyone opting it in.
 
-Run by the zentorch_stable POST_BUILD step; also usable by hand:
+Run by setup.py after the CMake build; also usable by hand:
 
-    python scripts/check-torch-abi.py <path to libzentorch_stable.so>
+    python scripts/check-torch-abi.py <path to libzentorch.so>
 """
 
 from __future__ import annotations
@@ -48,11 +48,7 @@ except ImportError:
 # This is a debt list, not a policy. Every entry means the library is not truly
 # portable: the symbol resolves out of libtorch_cpu.so on the build's torch and
 # may not on the one it is meant to survive. Shrink it, do not extend it.
-#
-# c10::MessageLogger is what LOG() expands to. The ~90 LOG(INFO)/LOG(WARNING)
-# call sites across the shared op sources all reach it, so removing this entry
-# means giving those sources a logger that is not ATen-backed.
-ALLOWED_UNSTABLE_PREFIXES: tuple[str, ...] = ("c10::MessageLogger::",)
+ALLOWED_UNSTABLE_PREFIXES: tuple[str, ...] = ()
 
 # Shown when the audit fails, because the fix is never obvious from a mangled
 # symbol name alone.
@@ -60,13 +56,13 @@ _GUIDANCE = """
 Each symbol above is an ATen entry point with no stable-ABI equivalent. Usually
 one of:
 
-  - TORCH_CHECK or LOG() reaching c10 because the source did not pick up the
-    header-only substitutions in Utils.hpp (they are behind
-    ZENTORCH_STABLE_ABI_LIB, so the file must include Utils.hpp).
+  - TORCH_CHECK or LOG() reaching c10 because the source did not use the
+    header-only substitutions in Utils.hpp (ZENTORCH_CHECK and ZENTORCH_LOG, so
+    the file must include Utils.hpp).
   - an at:: call with a torch::stable equivalent, e.g. at::parallel_for ->
     torch::stable::parallel_for.
-  - a source that is not portable yet and should be named in the exclusion list
-    in cmake/modules/StableAbiLibs.cmake, with a reason.
+  - a source that is not portable yet and has to be migrated to the stable API
+    before it can go into libzentorch.so.
 
 Find the source with:
   nm -C --undefined-only <object or library> | grep -E '\\b(at|c10)::'

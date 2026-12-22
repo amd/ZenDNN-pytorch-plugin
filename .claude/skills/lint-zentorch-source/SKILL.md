@@ -88,7 +88,7 @@ git clang-format -f
 ```
 
 - C++20, compiled with `-Wall -Werror`
-- Operator bindings live in `src/cpu/cpp/` and `Bindings.cpp`
+- Operators are registered in the `src/cpu/cpp/` source file that defines them
 
 ---
 

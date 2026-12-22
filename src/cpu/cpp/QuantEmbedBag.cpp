@@ -49,8 +49,8 @@ void zendnnl_quant_embedding_bag_out(
     bool include_last_offset, int64_t padding_idx,
     std::string zentorch_op_name) {
 
-  LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
-            << "Executing function: " << __FUNCTION__;
+  ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
+                     << "Executing function: " << __FUNCTION__;
 
   zen_quant_embed_tensor_check(weight, indices, offsets);
 
@@ -77,16 +77,17 @@ void zendnnl_quant_embedding_bag_out(
   unsigned long num_int4_elements_without_scale_zp =
       packed_weight_dim * (num_bits_per_packed_weight / num_bits_per_weight);
 
-  LOG(INFO) << "Embedding matrix dimensions: " << weight.size(0) << "x"
-            << dim_embedding;
+  ZENTORCH_LOG(INFO) << "Embedding matrix dimensions: " << weight.size(0) << "x"
+                     << dim_embedding;
 
-  LOG(INFO) << "Int4 weight matrix dimensions: " << weight.size(0) << "x"
-            << embedding_dim;
+  ZENTORCH_LOG(INFO) << "Int4 weight matrix dimensions: " << weight.size(0)
+                     << "x" << embedding_dim;
 
-  LOG(INFO) << "Int4 weights with scale and zp dimensions: " << weight.size(0)
-            << "x" << num_int4_elem;
+  ZENTORCH_LOG(INFO) << "Int4 weights with scale and zp dimensions: "
+                     << weight.size(0) << "x" << num_int4_elem;
 
-  LOG(INFO) << "Output dimensions: " << num_bags << "x" << embedding_dim;
+  ZENTORCH_LOG(INFO) << "Output dimensions: " << num_bags << "x"
+                     << embedding_dim;
 
   const bool per_sample_weights_defined =
       per_sample_weights_opt.has_value() && per_sample_weights_opt->defined();
@@ -158,7 +159,7 @@ void zendnnl_quant_embedding_bag_out(
 
   [[maybe_unused]] tensor_t per_sample_weights_tensor = tensor_t();
   if (per_sample_weights_defined) {
-    LOG(INFO) << "Using the per-sample weights tensor!";
+    ZENTORCH_LOG(INFO) << "Using the per-sample weights tensor!";
     set_zendnnl_tensor_attributes(*per_sample_weights_opt,
                                   per_sample_weights_tensor,
                                   "per_sample_weights");
@@ -185,13 +186,13 @@ void zendnnl_quant_embedding_bag_out(
                                       output_tensor, offsets_tensor);
   }
 
-  LOG(INFO) << "EmbeddingBag compute in progress...";
+  ZENTORCH_LOG(INFO) << "EmbeddingBag compute in progress...";
   status_t status = embedding_bag_operator.execute();
 
   ZENTORCH_CHECK(status == status_t::success, "operator ",
                  embedding_bag_operator.get_name(), " execution failed.");
 
-  LOG(INFO) << "Finished executing: " << __FUNCTION__ << "!\n";
+  ZENTORCH_LOG(INFO) << "Finished executing: " << __FUNCTION__ << "!\n";
 }
 
 torch::stable::Tensor zendnnl_quant_embedding_bag(
@@ -203,8 +204,8 @@ torch::stable::Tensor zendnnl_quant_embedding_bag(
     bool include_last_offset, int64_t padding_idx,
     std::string zentorch_op_name) {
 
-  LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
-            << "Executing function: " << __FUNCTION__;
+  ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
+                     << "Executing function: " << __FUNCTION__;
 
   auto [dim_embedding, packed_weight_dim, embedding_dim,
         num_bits_per_packed_weight] =
@@ -225,7 +226,7 @@ torch::stable::Tensor zendnnl_quant_embedding_bag(
       scale_grad_by_freq, mode, sparse, per_sample_weights_opt,
       include_last_offset, padding_idx, zentorch_op_name);
 
-  LOG(INFO) << "Finished executing: " << __FUNCTION__ << "!\n";
+  ZENTORCH_LOG(INFO) << "Finished executing: " << __FUNCTION__ << "!\n";
 
   return output;
 }
@@ -243,8 +244,8 @@ void zendnnl_horizontal_quant_embedding_bag_group_out(
     const std::vector<int64_t> &include_last_offset,
     const std::vector<int64_t> &padding_idx, std::string zentorch_op_name) {
 
-  LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
-            << "Executing function: " << __FUNCTION__;
+  ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
+                     << "Executing function: " << __FUNCTION__;
 
   const int num_eb_ops = static_cast<int>(weight.size());
 
@@ -303,7 +304,7 @@ void zendnnl_horizontal_quant_embedding_bag_group_out(
   ZENTORCH_CHECK(status == status_t::success,
                  "LOA-operator for group quant embedding bag failed.");
 
-  LOG(INFO) << "Finished executing: " << __FUNCTION__ << "!\n";
+  ZENTORCH_LOG(INFO) << "Finished executing: " << __FUNCTION__ << "!\n";
 }
 
 std::vector<torch::stable::Tensor>
@@ -343,7 +344,7 @@ zendnnl_horizontal_quant_embedding_bag_group_impl(
       scale_grad_by_freq, mode, sparse, per_sample_weights_opt,
       include_last_offset, padding_idx, zentorch_op_name);
 
-  LOG(INFO) << "Finished executing: " << __FUNCTION__ << "!\n";
+  ZENTORCH_LOG(INFO) << "Finished executing: " << __FUNCTION__ << "!\n";
 
   return outputs;
 }

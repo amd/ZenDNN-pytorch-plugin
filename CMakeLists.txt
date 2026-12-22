@@ -42,69 +42,77 @@ set(COMPILER_VERSION "${CMAKE_CXX_COMPILER_VERSION}")
 configure_file ("${CMAKE_CURRENT_SOURCE_DIR}/src/cpu/cpp/Config.hpp.in"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/cpu/cpp/Config.hpp")
 
-#TODO: Restructure this block to remove warnings
-file(GLOB ZENTORCH_CPP_SOURCES "${CMAKE_SOURCE_DIR}/src/cpu/cpp/*.cpp")
-set(ZENTORCH_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/src/cpu/cpp/")
-list(REMOVE_ITEM ZENTORCH_CPP_SOURCES "${CMAKE_SOURCE_DIR}/src/cpu/cpp/Bindings.cpp")
-
-add_library(zentorch SHARED ${ZENTORCH_CPP_SOURCES})
-
-target_compile_options(zentorch
-    PUBLIC
-    -ffile-prefix-map=${CMAKE_SOURCE_DIR}/=
-)
-
 add_dependencies(CPUkernels zendnnl::zendnnl_archive)
-add_dependencies(zentorch CPUkernels zendnnl::zendnnl_archive)
+set_target_properties(CPUkernels PROPERTIES EXCLUDE_FROM_ALL ON)
 
-set_target_properties(zentorch PROPERTIES
-                      LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/lib/)
-
-target_include_directories(zentorch PUBLIC
-                            ${ZENTORCH_INCLUDE_DIR}
-                            ${MHA_INCLUDE_DIR}
-                            ${TORCH_INCLUDE_DIRS}
-                            ${ZENDNNL_LIBRARY_INC_DIR}
-)
-
-target_link_libraries(zentorch PUBLIC 
-                        ${MHA_LIBRARIES} 
-                        ${TORCH_LIBRARIES}
-                        zendnnl::zendnnl_archive
-)
-
-# -----------------------------------------------------------------------------
-# High-level modules/framework may have overlapping dependencies like oneDNN,
-# libxsmm, fbgemm, aocl-dlp, etc with ZenDNN. With two global copies in one
-# process, the dynamic linker collapses them to a single definition. This can
-# cause linking issues.
-# For example, an object created through framework's dependency can be destroyed
-# by the ZenDNN's incompatible dependency.
-# To solve this in a wholistic way, we are not exposing all the symbols of the
-# dependencies.
-# --exclude-libs,ALL marks every symbol pulled from static archives as LOCAL
-# in this .so's dynamic symbol table.
-# -----------------------------------------------------------------------------
-target_link_options(zentorch PRIVATE
-                        "LINKER:--exclude-libs,ALL"
-)
-
-message(STATUS "zentorch PROJECT_NAME, ${PROJECT_NAME}")
-if(DEFINED INSTALL_LIB_DIR AND INSTALL_LIB_DIR)
-add_custom_command(
-    TARGET zentorch  POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E make_directory
-            ${CMAKE_SOURCE_DIR}/${INSTALL_LIB_DIR}/${PROJECT_NAME}
-    COMMAND ${CMAKE_COMMAND} -E copy
-            ${CMAKE_CURRENT_BINARY_DIR}/lib/libzentorch.so
-            ${CMAKE_SOURCE_DIR}/${INSTALL_LIB_DIR}/${PROJECT_NAME}/libzentorch.so)
+# libzentorch.so is stable-ABI only. It links libtorch_cpu.so alone (unversioned
+# soname, no RPATH), so it loads on any torch >= the torch it was built with.
+# find_package(Torch) sets TORCH_INSTALL_PREFIX to the torch package root.
+set(ZENTORCH_TORCH_CPU_LIB "${TORCH_INSTALL_PREFIX}/lib/libtorch_cpu.so")
+if(NOT EXISTS "${ZENTORCH_TORCH_CPU_LIB}")
+    message(FATAL_ERROR "libtorch_cpu.so not found at ${ZENTORCH_TORCH_CPU_LIB}")
 endif()
 
-if(ZENTORCH_STABLE_ABI_LIB_BUILD)
-    include(StableAbiLibs)
-elseif(DEFINED INSTALL_LIB_DIR AND INSTALL_LIB_DIR)
-    file(REMOVE
-        "${CMAKE_SOURCE_DIR}/${INSTALL_LIB_DIR}/${PROJECT_NAME}/libzentorch_stable.so")
+# Globs, so a newly added op is part of the library by default. setup.py audits
+# the result with scripts/check-torch-abi.py.
+file(GLOB ZENTORCH_CPP_SOURCES "${CMAKE_SOURCE_DIR}/src/cpu/cpp/*.cpp")
+set(ZENTORCH_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/src/cpu/cpp/")
+
+# Kernels live under kernels/, outside the glob above. Compile them here so
+# libCPUkernels.a stays out of this library. FindCPUkernels.cmake already puts
+# the AVX-512 flags on these sources; setting them again would replace those
+# flags and drop -fPIC. This is the same recursive glob FindCPUkernels.cmake
+# uses, so a kernel added later under kernels/ cannot end up in that archive
+# only, which nothing links, and leave undefined zentorch:: symbols here.
+file(GLOB_RECURSE ZENTORCH_KERNEL_SOURCES
+    "${CMAKE_SOURCE_DIR}/src/cpu/cpp/kernels/*.cpp")
+list(APPEND ZENTORCH_CPP_SOURCES ${ZENTORCH_KERNEL_SOURCES})
+
+# TODO(ZENAI-6032): compile every source above with -DTORCH_STABLE_ONLY, minus an
+# explicit list of files not converted yet, so new files get the check by
+# default. The audit only sees imported symbols, not inline code from headers.
+# Blockers to remove first: torch/all.h, cpuinfo.h (cpuinfo_isa is a torch-internal
+# struct whose layout can change in a later torch, which the audit cannot see),
+# c10::kX and the c10 Half/BFloat16/ScalarType headers in Utils.hpp, ATen/ATen.h
+# (Ops.hpp, DynamicQLinear.*), c10/util/StringUtil.h (c10::Join), c10::irange and
+# c10::IntArrayRef. The GDN file ChunkGatedDeltaRuleFwd.cpp (ATen/cpu/vec) stays
+# off the flag for now.
+add_library(zentorch SHARED ${ZENTORCH_CPP_SOURCES})
+add_dependencies(zentorch zendnnl::zendnnl_archive)
+target_compile_features(zentorch PUBLIC cxx_std_17)
+# Remap paths so ZENTORCH_CHECK and similar macros print paths relative to the
+# source tree instead of absolute build-host paths.
+target_compile_options(zentorch PRIVATE
+    -fopenmp
+    -ffile-prefix-map=${CMAKE_SOURCE_DIR}/=)
+target_include_directories(zentorch PRIVATE
+    ${ZENTORCH_INCLUDE_DIR}
+    ${ZENDNNL_LIBRARY_INC_DIR})
+# SYSTEM so -Wall -Werror does not apply inside torch's own headers.
+target_include_directories(zentorch SYSTEM PRIVATE ${TORCH_INCLUDE_DIRS})
+target_link_libraries(zentorch PRIVATE
+    zendnnl::zendnnl_archive
+    OpenMP::OpenMP_CXX
+    ${CMAKE_DL_LIBS}
+    rt)
+target_link_options(zentorch PRIVATE
+    "LINKER:--exclude-libs,ALL"
+    "LINKER:--no-as-needed"
+    "${ZENTORCH_TORCH_CPU_LIB}"
+    "LINKER:--as-needed")
+set_target_properties(zentorch PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/lib/
+    BUILD_RPATH ""
+    INSTALL_RPATH "")
+
+if(DEFINED INSTALL_LIB_DIR)
+    add_custom_command(
+        TARGET zentorch POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory
+            ${CMAKE_SOURCE_DIR}/${INSTALL_LIB_DIR}/${PROJECT_NAME}
+        COMMAND ${CMAKE_COMMAND} -E copy
+            $<TARGET_FILE:zentorch>
+            ${CMAKE_SOURCE_DIR}/${INSTALL_LIB_DIR}/${PROJECT_NAME}/)
 endif()
 
 # Set default build type

@@ -1,10 +1,11 @@
 /******************************************************************************
- * Copyright (c) 2023-2025 Advanced Micro Devices, Inc.
+ * Copyright (c) 2023-2026 Advanced Micro Devices, Inc.
  * All rights reserved.
  ******************************************************************************/
 
 #include "Config.hpp"
 #include <sstream>
+#include <torch/csrc/stable/library.h>
 #include <zendnnl_version.hpp>
 
 namespace zentorch {
@@ -36,6 +37,14 @@ std::string show_config() {
      << "\n";
 
   return ss.str();
+}
+
+STABLE_TORCH_LIBRARY_FRAGMENT(zentorch, m) {
+  m.def("zentorch_show_config() -> str");
+}
+
+STABLE_TORCH_LIBRARY_IMPL(zentorch, CompositeExplicitAutograd, m) {
+  m.impl("zentorch_show_config", TORCH_BOX(&zentorch::show_config));
 }
 
 } // namespace zentorch

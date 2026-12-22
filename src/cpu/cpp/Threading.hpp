@@ -1,8 +1,9 @@
 /******************************************************************************
- * Copyright (c) 2025 Advanced Micro Devices, Inc.
+ * Copyright (c) 2025-2026 Advanced Micro Devices, Inc.
  * All rights reserved.
  ******************************************************************************/
 
+#include <cstdint>
 #include <vector>
 
 namespace zentorch {
@@ -13,6 +14,6 @@ namespace zentorch {
  *
  * @param cpu_core_list Lists of cores for the process to be binded
  */
-void thread_bind(const std::vector<int32_t> &cpu_core_list);
+void thread_bind(const std::vector<int64_t> &cpu_core_list);
 
 } // namespace zentorch

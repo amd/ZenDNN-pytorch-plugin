@@ -64,8 +64,9 @@ logger = get_logger(__name__)
 # after validating each new patch release.
 VLLM_MIN_VERSION = "0.33.0"
 VLLM_MAX_VERSION = "0.35.0"
-# vLLM 0.33-0.35 pin torch 2.14.0; any 2.14.x patch release is accepted (zentorch's
-# native library is minor-locked, see zentorch/__init__.py).
+# vLLM 0.33-0.35 pin torch 2.14.0; any 2.14.x patch release is accepted. This
+# window is the range validated with this plugin; see zentorch/__init__.py for
+# the PyTorch versions the native library itself loads on.
 TORCH_VERSION = (2, 14)
 
 
@@ -368,8 +369,6 @@ def register() -> str | None:
 
     # Master hardware gate: every zentorch vLLM optimization requires AVX-512.
     # Without it, return None so vLLM falls back to the stock CpuPlatform.
-    # The op is registered in both libraries, so this does not import
-    # zentorch._C (that would load libzentorch.so next to libzentorch_stable.so).
     if not zentorch_device_supported("zentorch_is_avx512_supported"):
         logger.warning(
             "[zentorch] AVX-512 not detected; zentorch optimizations are "

@@ -113,6 +113,7 @@ RUN cd /ZenDNN && git checkout ${ZENDNN_REF}
 
 RUN cd /ZenDNN_PyTorch_Plugin && \
     git checkout ${ZENTORCH_REF} && \
+    pip install -r requirements.txt && \
     export CC=$(which gcc) CXX=$(which g++) && \
     rm -rf build dist *.egg-info && \
     python setup.py bdist_wheel && \

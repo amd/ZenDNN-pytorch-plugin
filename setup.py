@@ -3,12 +3,13 @@
 # All rights reserved.
 # ******************************************************************************
 
-from setuptools import setup
-from torch.utils.cpp_extension import BuildExtension, CppExtension
+from setuptools import Distribution, setup
+from setuptools.command.build_ext import build_ext
 from packaging.version import parse
 from torch.torch_version import __version__ as torch_version
 from os.path import join as Path
 import datetime
+import glob
 import os
 import sys
 import shutil
@@ -26,13 +27,17 @@ if (_pt_parsed.major, _pt_parsed.minor) < (2, 14):
 
 ZENTORCH_CXX_STANDARD = 20
 
-# Strip before setup() so setuptools does not treat --stable as unknown.
-ZENTORCH_STABLE_ABI_LIB_BUILD = "--stable" in sys.argv
-while "--stable" in sys.argv:
-    sys.argv.remove("--stable")
+
+# libzentorch.so is built by CMake and shipped via package_data, with no
+# ext_modules entry. Telling setuptools this is a binary distribution ensures
+# build_ext still runs and the wheel is tagged as platform-specific (e.g.
+# linux_x86_64) rather than pure-Python (py3-none-any).
+class BinaryDistribution(Distribution):
+    def has_ext_modules(self):
+        return True
 
 
-class CustomBuildExtension(BuildExtension):
+class CustomBuildExtension(build_ext):
     def run(self) -> None:
         """
         Invoke the CMAKE compilation commands.
@@ -45,6 +50,12 @@ class CustomBuildExtension(BuildExtension):
         #  self.build_temp is created as part of following line
         os.makedirs(os.path.join(self.build_temp, "lib"), exist_ok=True)
         os.makedirs(os.path.join(self.build_lib), exist_ok=True)
+
+        # Files of the old two-library layout would otherwise be packaged from
+        # an incremental build.
+        for stale in ("_C.*.so", "libzentorch_stable.so"):
+            for path in glob.glob(os.path.join(self.build_lib, PACKAGE_NAME, stale)):
+                os.remove(path)
 
         rc, out, err = subproc_communicate("which python")
         if rc == 0:
@@ -73,7 +84,6 @@ class CustomBuildExtension(BuildExtension):
             f"-DCMAKE_PREFIX_PATH={torch_cmake_prefix_path}",
             f"-DINSTALL_LIB_DIR={self.build_lib}",
             f"-DCMAKE_CXX_STANDARD={ZENTORCH_CXX_STANDARD}",
-            f"-DZENTORCH_STABLE_ABI_LIB_BUILD={'ON' if ZENTORCH_STABLE_ABI_LIB_BUILD else 'OFF'}",
         ]
 
         # Add compile flags to cmake
@@ -88,17 +98,14 @@ class CustomBuildExtension(BuildExtension):
         super().run()
 
     def audit_stable_abi(self) -> None:
-        """Fail the build if libzentorch_stable.so uses an ATen symbol.
+        """Fail the build if libzentorch.so uses an ATen symbol.
 
         The linker will not catch this: the .so can leave those symbols
         undefined and they resolve later from libtorch_cpu.so, so a bad
         wheel still builds. Run the audit here so we check the packaged copy
         on every build, not only when cmake relinks.
         """
-        library = os.path.join(self.build_lib, PACKAGE_NAME, "libzentorch_stable.so")
-        if not os.path.exists(library):
-            # ZENTORCH_STABLE_ABI_LIB_BUILD=OFF, so there is nothing to audit.
-            return
+        library = os.path.join(self.build_lib, PACKAGE_NAME, "libzentorch.so")
 
         self.spawn(
             [
@@ -111,22 +118,6 @@ class CustomBuildExtension(BuildExtension):
                 library,
             ]
         )
-
-    def build_extensions(self) -> None:
-        """
-        Dynamically add the static libraries generated during compile phase.
-        """
-        project_root_dir = os.path.abspath(os.path.dirname(__file__))
-
-        extension = self.extensions[0]
-
-        extra_objects = [
-            Path(project_root_dir, self.build_lib, PACKAGE_NAME, "libzentorch.so"),
-        ]
-
-        extension.extra_objects.extend(extra_objects)
-
-        super().build_extensions()
 
 
 def subproc_communicate(cmd):
@@ -247,12 +238,6 @@ ZENTORCH_VLLM_PLUGIN_BUILD = os.getenv("ZENTORCH_VLLM_PLUGIN_BUILD", "1") != "0"
 
 # Initializing all the parameters for the setup function
 project_root_dir = os.path.abspath(os.path.dirname(__file__))
-sources = [Path(project_root_dir, "src", "cpu", "cpp", "Bindings.cpp")]
-
-include_dirs = [
-    Path(project_root_dir, "third_party", "ZenDNN", "inc"),
-    Path(project_root_dir, "third_party", "ZenDNN", "third_party", "fbgemm", "include"),
-]
 
 zentorch_build_version = os.getenv("ZenTorch_BUILD_VERSION", PACKAGE_VERSION)
 git_sha = get_commit_hash(project_root_dir)
@@ -364,15 +349,7 @@ def main():
         license="MIT",
         keywords="pytorch tensor machine learning plugin ZenDNN AMD",
         install_requires=wheel_file_dependencies,
-        ext_modules=[
-            CppExtension(
-                name=f"{PACKAGE_NAME}._C",
-                sources=sources,
-                include_dirs=include_dirs,
-                extra_compile_args=zentorch_compile_args,
-                extra_link_args=['-Wl,-rpath,$ORIGIN'],
-            )
-        ],
+        distclass=BinaryDistribution,
         cmdclass={
             "build_ext": CustomBuildExtension,
         },
@@ -381,7 +358,7 @@ def main():
         package_data={
             PACKAGE_NAME: [
                 "include/*.hpp",
-                *(["libzentorch_stable.so"] if ZENTORCH_STABLE_ABI_LIB_BUILD else []),
+                "libzentorch.so",
             ],
         },
         extras_require=extras_require,

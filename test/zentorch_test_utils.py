@@ -27,20 +27,12 @@ except ImportError:
     counters = None
     has_zentorch = False
 
-# libzentorch.so is not loaded when the runtime torch minor version differs from
-# the build; only the stable-ABI ops are, out of libzentorch_stable.so. The
-# compile backend and the _C pybind module go with it, so suites that drive
-# torch.compile or the pattern-matcher counters gate on this rather than on
-# has_zentorch. Ops present in both libraries keep running either way.
-has_zentorch_full = bool(has_zentorch and not zentorch.__stable_abi_only__)
-
 
 def has_zentorch_ops(*op_names):
     """True when every named op is registered by the library currently loaded.
 
-    Tests for ops that have not been migrated to the stable ABI yet gate on this
-    rather than on has_zentorch_full, so each one starts running by itself once
-    its op becomes portable.
+    Tests for ops that are not registered in every build gate on this, so each
+    one starts running by itself once its op is registered.
     """
     return has_zentorch and all(
         hasattr(torch.ops.zentorch, name) for name in op_names

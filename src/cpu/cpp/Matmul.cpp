@@ -288,7 +288,7 @@ addmm_impl(const torch::stable::Tensor &self, const torch::stable::Tensor &mat1,
 
   // Scalar input or 1d input
   if (self.dim() == 0 || self.dim() == 1) {
-    LOG(WARNING)
+    ZENTORCH_LOG(WARNING)
         << "WARNING: Inefficient usage of the addmm function detected.";
     // Reshape and expand the add input tensor to match the
     // output shape of the matrix multiplication.

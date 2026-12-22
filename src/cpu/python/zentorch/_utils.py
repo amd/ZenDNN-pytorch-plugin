@@ -33,8 +33,8 @@ _SUPPORTED_MOE_ACTIVATIONS = ("gelu", "gelu_tanh", "silu", "swigluoai")
 def zentorch_device_supported(op_name: str) -> bool:
     """Return the zentorch ISA op named ``op_name``.
 
-    Capabilities.cpp registers ``zentorch_is_*_supported`` in both the full
-    library and the stable-ABI library, so this call works in either mode.
+    Capabilities.cpp registers ``zentorch_is_*_supported`` as ops in
+    libzentorch.so.
     """
     return bool(getattr(torch.ops.zentorch, op_name)())
 

@@ -33,16 +33,14 @@ def _check_dual_install():
 _check_dual_install()
 import os  # noqa: E402
 import ctypes  # noqa: E402
-import warnings  # noqa: E402
 import torch  # noqa: F401,E402
 
 from ._build_info import __torchversion__ as buildtime_torchversion  # noqa: E402
+from torch.torch_version import TorchVersion  # noqa: E402
 from torch.torch_version import __version__ as runtime_torchversion  # noqa: E402
 
-# Pytorch lacks symbol-level compatibility, so libzentorch.so is pinned to the
-# build-time minor version. libzentorch_stable.so carries the stable-ABI subset
-# of the ops and loads in its place when the runtime minor version differs.
-# Exactly one of the two is loaded per process.
+# libzentorch.so uses only the PyTorch stable ABI, so it loads on the PyTorch
+# version it was built with and on any newer one.
 
 
 def _get_minor_version(torch_version):
@@ -60,43 +58,35 @@ def _get_minor_version(torch_version):
 
 _runtime_minor = _get_minor_version(runtime_torchversion)
 _buildtime_minor = _get_minor_version(buildtime_torchversion)
-# _info.py reads this during package init; keep the assignment before that import.
-__stable_abi_only__ = _runtime_minor != _buildtime_minor
 
-_lib_dir = os.path.dirname(os.path.abspath(__file__))
-_lib_path = os.path.join(_lib_dir, "libzentorch.so")
-_stable_lib_path = os.path.join(_lib_dir, "libzentorch_stable.so")
-
-if not __stable_abi_only__:
-    # Load libzentorch.so with RTLD_GLOBAL so that AOTI-compiled modules can
-    # find the shim functions (aoti_torch_cpu_zentorch_*).
-    # This MUST happen after `torch` has been imported above: libzentorch.so
-    # references ATen symbols from libtorch_cpu.so, and RTLD_NOW would fail
-    # to resolve them if the torch shared libraries are not yet loaded.
-    if os.path.exists(_lib_path):
-        # The mode parameter must be passed directly to CDLL for RTLD_GLOBAL to work
-        ctypes.CDLL(_lib_path, mode=os.RTLD_GLOBAL | os.RTLD_NOW)
-elif os.path.exists(_stable_lib_path):
-    warnings.warn(
-        f"PyTorch {runtime_torchversion} does not match the zentorch build "
-        f"({_buildtime_minor}.x): loading the stable-ABI ops from "
-        f"libzentorch_stable.so. Rebuild zentorch to get the full backend.",
-        stacklevel=1,
-    )
-    # RTLD_GLOBAL, same as libzentorch.so, so an AOTI model can resolve
-    # aoti_torch_cpu_zentorch_*. Static initializers register the ops.
-    ctypes.CDLL(_stable_lib_path, mode=os.RTLD_GLOBAL | os.RTLD_NOW)
-else:
+if TorchVersion(_runtime_minor) < _buildtime_minor:
     raise ImportError(
         f"Incompatible PyTorch version {runtime_torchversion} detected. "
         f"The installed zentorch binary is only compatible "
-        f"with PyTorch versions {_buildtime_minor}.x"
+        f"with PyTorch versions {_buildtime_minor} and newer"
     )
 
-# Neither of these depends on which native library loaded: the fp16 registry is
-# pure Python keyed off an env var, and the version metadata comes from
-# _build_info. Keeping them outside the branch keeps the package's Python
-# surface identical in both modes.
+# The stable ABI is only promised within one major version. A binary built for
+# 2.x says nothing about 3.x, so do not load it there.
+_buildtime_major = _buildtime_minor.split(".")[0]
+if _runtime_minor.split(".")[0] != _buildtime_major:
+    raise ImportError(
+        f"Incompatible PyTorch version {runtime_torchversion} detected. "
+        f"The installed zentorch binary was built for PyTorch {_buildtime_minor} "
+        f"and only works with PyTorch {_buildtime_major}.x "
+        f"({_buildtime_minor} and newer)"
+    )
+
+_lib_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libzentorch.so")
+
+# Load libzentorch.so with RTLD_GLOBAL so that AOTI-compiled modules can
+# find the shim functions (aoti_torch_cpu_zentorch_*).
+# This MUST happen after `torch` has been imported above: libzentorch.so
+# references symbols from libtorch_cpu.so, and RTLD_NOW would fail
+# to resolve them if the torch shared libraries are not yet loaded.
+# The mode parameter must be passed directly to CDLL for RTLD_GLOBAL to work
+ctypes.CDLL(_lib_path, mode=os.RTLD_GLOBAL | os.RTLD_NOW)
+
 from ._info import (  # noqa: F401,E402
     __config__,
     __version__,
@@ -119,6 +109,4 @@ from ._compile_backend import (  # noqa: F401,E402
 )
 from . import _lowerings  # noqa: F401,E402
 from . import _meta_registrations  # noqa: F401,E402
-if not __stable_abi_only__:
-    # thread_bind lives in the pybind module, which is tied to one torch minor.
-    from . import utils  # noqa: F401,E402
+from . import utils  # noqa: F401,E402

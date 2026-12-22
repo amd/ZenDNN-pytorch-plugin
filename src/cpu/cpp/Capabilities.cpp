@@ -4,12 +4,9 @@
  ******************************************************************************/
 
 // The ISA probes are exposed as ops, mirroring the cache flush in
-// WeightReorder.cpp, so they are reachable from both libraries. The same checks
-// are available through the _C pybind module (Bindings.cpp), but _C links
-// libtorch_python.so and libzentorch.so and so cannot be imported when the
-// portable library is the one that loaded. Callers that must know what the
-// machine supports - the test suite selecting dtypes, a serving stack choosing
-// a precision - would otherwise have no answer in that mode.
+// WeightReorder.cpp, so Python callers (e.g. the test suite selecting dtypes or
+// a serving stack choosing a precision) can query hardware support through
+// torch.ops.zentorch without a pybind11 module.
 //
 // Keyed on CompositeExplicitAutograd rather than CPU because these schemas take
 // no tensors, so the dispatcher computes an empty key set and needs a

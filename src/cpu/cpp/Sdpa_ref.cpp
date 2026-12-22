@@ -115,8 +115,8 @@ zentorch_scaled_dot_product_attention_impl(
     const torch::stable::Tensor &value, double dropout_p, bool is_causal,
     std::optional<torch::stable::Tensor> attn_mask, std::optional<double> scale,
     int64_t sliding_window_size, torch::stable::Tensor &output) {
-  LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
-            << "Executing function: " << __FUNCTION__;
+  ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
+                     << "Executing function: " << __FUNCTION__;
   const auto dtype = query.scalar_type();
   int64_t batchSize = query.size(0);
   int64_t qSize = query.size(2);
@@ -212,9 +212,9 @@ void zentorch_sdpa_out(const torch::stable::Tensor &query,
                        std::optional<std::vector<int32_t>> cu_seqlens_k,
                        std::string zentorch_op_name,
                        torch::stable::Tensor &out) {
-  LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
-            << "Executing function: " << __FUNCTION__
-            << " zentorch_op_name: " << zentorch_op_name;
+  ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
+                     << "Executing function: " << __FUNCTION__
+                     << " zentorch_op_name: " << zentorch_op_name;
   // Packed [total_tokens, heads, head_dim]. A missing cu_seqlens_k uses the
   // query offsets. seq_len / kv_seq_len are loose upper bounds.
   if (cu_seqlens_q.has_value()) {
@@ -242,9 +242,9 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> zentorch_sdpa(
     const torch::stable::Tensor &value, double dropout_p, bool is_causal,
     std::optional<torch::stable::Tensor> attn_mask, std::optional<double> scale,
     int64_t sliding_window_size, std::string zentorch_op_name) {
-  LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
-            << "Executing function: " << __FUNCTION__
-            << " zentorch_op_name: " << zentorch_op_name;
+  ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
+                     << "Executing function: " << __FUNCTION__
+                     << " zentorch_op_name: " << zentorch_op_name;
   torch::stable::Tensor output = torch::stable::empty_like(query);
   return zentorch_scaled_dot_product_attention_impl(
       query, key, value, dropout_p, is_causal, std::move(attn_mask), scale,

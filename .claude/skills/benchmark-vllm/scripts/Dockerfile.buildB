@@ -26,6 +26,7 @@ COPY ZenDNN_PyTorch_Plugin /src/ZenDNN_PyTorch_Plugin
 # prebuilt zentorch (same py312 venv already on PATH).
 RUN cd /src/ZenDNN_PyTorch_Plugin && \
     rm -rf build dist third_party/ZenDNN *.egg-info && \
+    pip install -r requirements.txt && \
     python setup.py bdist_wheel && \
     pip install --force-reinstall --no-deps dist/*.whl && \
     python -c "import zentorch, torch, vllm; print('zentorch', zentorch.__version__, '| torch', torch.__version__, '| vllm', vllm.__version__)"

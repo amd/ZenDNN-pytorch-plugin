@@ -76,7 +76,7 @@ _zentorch_ consists of three parts. They are
 - Build System
 
 ### 1.2.1. ZenDNN Integration Code
-ZenDNN is integrated into _zentorch_ using CPP code which interfaces ATen API to ZenDNN's API. This code exports torch compatible API similar to ATen IR of PyTorch. The exported API is made available for usage from python code using TORCH_LIBRARY, TORCH_LIBRARY_FRAGMENT and TORCH_LIBRARY_IMPL. Integration code is linked and compiled into _zentorch_ using CppExtension provided by PyTorch.
+ZenDNN is integrated into _zentorch_ using CPP code which interfaces PyTorch's C++ API to ZenDNN's API. This code exports torch compatible API similar to ATen IR of PyTorch. The exported API is made available for usage from python code using PyTorch's operator library registration macros. Integration code is compiled by CMake into a single `libzentorch.so`.
 
 The following ops are integrated as of now:
 - Embedding bag op
@@ -97,7 +97,7 @@ The static library for ZenDNN and the cpp Extension modules that bind the ZenDNN
 CMake downloads the ZenDNN during configure stage. It generates a config.h with GIT hashes of ZenDNN. It downloads ZenDNN as a static library.
 
 #### 1.2.3.2. Packaging into a Wheel File
-The CPP code, being an extension module, is built through CppExtension. It takes various attributes to zentorch. `setup.py` also adds in various attributes to the _zentorch_ for debugging and providing additional information.
+The CPP code is built by CMake into `libzentorch.so`, which `setup.py` packages into the wheel. `setup.py` also adds in various attributes to the _zentorch_ for debugging and providing additional information.
 
 ## 1.3. Third Party Libraries
 _zentorch_ uses following library for its functionality.

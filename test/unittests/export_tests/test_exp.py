@@ -17,19 +17,16 @@ sys.path.append(str(Path(__file__).parent.parent))
 from unittest_utils import (  # noqa: 402
     AddmmTestCase,
     DataTypes,
-    has_zentorch_full,
+    has_zentorch,
     run_tests,
     supported_dtypes,
     counters,
 )
 
-# export_optimize_pass lives in libzentorch.so, so it is absent when only the
-# portable library loaded. Evaluated here at import time, before the class-level
-# skip below can take effect.
+# Evaluated here at import time, before the class-level skip below can take
+# effect, so it must not touch zentorch when zentorch is not installed.
 ind_conf = (
-    {"joint_custom_post_pass": zentorch.export_optimize_pass}
-    if has_zentorch_full
-    else {}
+    {"joint_custom_post_pass": zentorch.export_optimize_pass} if has_zentorch else {}
 )
 
 
@@ -113,9 +110,7 @@ class LinearBinaryBinaryNet(nn.Module):
         return self.linear(x) * binary_1 + binary_2
 
 
-@unittest.skipUnless(
-    has_zentorch_full, "Export pass requires the full zentorch backend"
-)
+@unittest.skipUnless(has_zentorch, "Export pass requires zentorch")
 class TestExport(AddmmTestCase):
     @torch.inference_mode()
     def test_export(self):

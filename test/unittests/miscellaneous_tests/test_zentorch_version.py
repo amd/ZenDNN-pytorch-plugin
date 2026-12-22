@@ -56,5 +56,17 @@ class Test_ZenTorch_Dual_Install(Zentorch_TestCase):
         self.assertIn("zentorch-weekly", error_message)
 
 
+@unittest.skipIf(not has_zentorch, "ZENTORCH is not installed")
+class Test_ZenTorch_Thread_Bind(Zentorch_TestCase):
+    def test_thread_bind_empty_core_list(self):
+        with self.assertRaisesRegex(RuntimeError, "core_ids is empty"):
+            zentorch.utils.thread_bind([])
+
+    def test_thread_bind_core_id_out_of_range(self):
+        for core_id in (-1, 1 << 20):
+            with self.assertRaisesRegex(RuntimeError, "out of range"):
+                zentorch.utils.thread_bind([core_id])
+
+
 if __name__ == "__main__":
     run_tests()
