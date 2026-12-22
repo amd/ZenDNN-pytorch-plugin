@@ -1840,8 +1840,8 @@ def _make_woq_linear_unary_class(class_name, op_overload, cpp_kernel_name):
             weight_scales.realize()
 
             *m, _ic = input.get_size()
-            # WOQ packed weight is laid out (K_packed, N); out_features = N
-            _kpacked, oc = weight.get_size()
+            # scales are (G, N); the weight may be either view.
+            oc = weight_scales.get_size()[-1]
             output_size = list(m) + [oc]
 
             inputs = [input, weight, weight_scales]
@@ -1952,8 +1952,8 @@ class zentorch_WoqLinearAdd(ExternKernelOut):
         add_input = cls.require_contiguous(cls.realize_input(add_input))
 
         *m, _ic = input.get_size()
-        # WOQ packed weight is laid out (K_packed, N); out_features = N
-        _kpacked, oc = weight.get_size()
+        # scales are (G, N); the weight may be either view.
+        oc = weight_scales.get_size()[-1]
         output_size = list(m) + [oc]
 
         inputs = [input, weight, weight_scales]
@@ -2047,8 +2047,8 @@ def _make_woq_linear_binary_binary_class(class_name, op_overload, cpp_kernel_nam
             binary2_input = cls.require_contiguous(cls.realize_input(binary2_input))
 
             *m, _ic = input.get_size()
-            # WOQ packed weight is laid out (K_packed, N); out_features = N
-            _kpacked, oc = weight.get_size()
+            # scales are (G, N); the weight may be either view.
+            oc = weight_scales.get_size()[-1]
             output_size = list(m) + [oc]
 
             inputs = [input, weight, weight_scales]

@@ -156,9 +156,11 @@ is the even K index and the high nibble is the odd one, and on little-endian
 (x86/Zen) this is the same byte stream as the s4 layout. So the contiguous int32
 `[N, K/8]` output needs no separate packing op.
 
-DA8W4 (`zentorch_dynamic_qlinear`) takes this buffer as is, with no
-`.view(torch.int8)`. The `[N, K-dim]` orientation is consumed directly with
-`transB=true`. `zentorch_dynamic_qlinear` still accepts the int8 `[N, K/2]` view
+DA8W4 (`zentorch_dynamic_qlinear`) and W4A16 (`zentorch_woq_linear`) both take
+this one buffer, with no `.view(torch.int8)` and no `.t()`. The `[N, K-dim]`
+orientation is consumed directly with `transB=true`. `zentorch_woq_linear` also
+accepts the transposed `[K/8, N]` view, which vLLM's in-tree W4A16 kernel still
+passes. `zentorch_dynamic_qlinear` still accepts the int8 `[N, K/2]` view
 of the same bytes.
 
 vLLM's in-tree DA8W4 kernel (0.33, 0.34 and `main`, `mixed_precision/zentorch.py`)

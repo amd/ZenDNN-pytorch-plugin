@@ -54,15 +54,16 @@ class WOQ_Linear_Direct_Model(nn.Module):
     ``dq_weight`` gives a pure-PyTorch reference via ``reference()``.
     """
 
-    def __init__(self, weight, bias=None, group_size=None):
+    def __init__(self, weight, bias=None, group_size=None, transposed=True):
         super().__init__()
         # The seeded self.data tensors, so a dumped failure replays the same weight.
         q_weight, scale, dq_weight = _quantize_weight(weight, group_size)
         packed = torch.ops.zentorch.zentorch_woq_repack_weight(q_weight)
-        # Non-contiguous transposed view, not .contiguous(): the packed
-        # int32 layout is stride-sensitive, and a contiguous copy silently
-        # reorders the packed nibbles (matches op_tests/test_woq_linear.py).
-        self.register_buffer("packed_weight", packed.transpose(0, 1))
+        # The [N, K/8] repack output, or vLLM's transposed [K/8, N] view of it.
+        # Not a contiguous copy of the view: the op reads that as [N, K/8].
+        self.register_buffer(
+            "packed_weight", packed.transpose(0, 1) if transposed else packed
+        )
         # [N, G] -> [G, N], the layout the op takes.
         self.register_buffer("scale", scale.transpose(0, 1).contiguous())
         self.register_buffer("bias", bias)
@@ -196,20 +197,26 @@ class Test_WOQ_Linear_Direct_Call(WOQTestCase):
     @torch.inference_mode()
     def test_woq_linear_direct_call(self, freeze_opt, cpp_wrapper):
         # No fusion: the base op is called directly, so only the .out
-        # lowering counter applies.
-        model = WOQ_Linear_Direct_Model(
-            self.data.woq_weight, self.data.woq_bias, self.data.group_size
-        ).eval()
-        self._assert_woq(
-            model,
-            (self.data.woq_input,),
-            "zentorch_woq_linear",
-            "direct zentorch_woq_linear call",
-            freeze_opt=freeze_opt,
-            cpp_wrapper=cpp_wrapper,
-            check_fusion_counter=False,
-            check_out_variant=True,
-        )
+        # lowering counter applies. Both weight layouts go through the
+        # lowering, freezing and cpp_wrapper.
+        for transposed in (True, False):
+            with self.subTest(transposed=transposed):
+                model = WOQ_Linear_Direct_Model(
+                    self.data.woq_weight,
+                    self.data.woq_bias,
+                    self.data.group_size,
+                    transposed=transposed,
+                ).eval()
+                self._assert_woq(
+                    model,
+                    (self.data.woq_input,),
+                    "zentorch_woq_linear",
+                    "direct zentorch_woq_linear call",
+                    freeze_opt=freeze_opt,
+                    cpp_wrapper=cpp_wrapper,
+                    check_fusion_counter=False,
+                    check_out_variant=True,
+                )
 
     @inductor_config.patch(force_disable_caches=True)
     @WOQTestCase.hypothesis_params_woq_itr(

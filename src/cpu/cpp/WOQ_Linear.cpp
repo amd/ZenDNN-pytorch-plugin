@@ -13,6 +13,70 @@
 namespace zentorch {
 using namespace zendnnl::interface;
 
+namespace {
+
+// The int32 s4 weight is the contiguous [N, K/8] from
+// zentorch_woq_repack_weight, or its transposed [K/8, N] view (vLLM's W4A16
+// kernel passes that). Both hold the same N-major bytes, so the layout is read
+// from the strides. A misread swaps N and K/8, which the weight_scales and
+// input K checks reject, except in these cases that are not detected:
+// - N == K/8: a contiguous copy of the transposed view (.t().contiguous()) is
+//   K-major but has the strides of [N, K/8], so it is read as [N, K/8] and
+//   gives wrong output.
+// - N == 1 or K == 8: the stride of a size-1 dim carries no layout information
+//   (both views count as contiguous, and e.g. .clone() may rewrite it), so the
+//   weight can be read in the wrong orientation; the shape checks then raise.
+struct WoqWeightDims {
+  int64_t N;
+  int64_t K_packed;
+};
+
+WoqWeightDims get_woq_weight_dims(const torch::stable::Tensor &weight) {
+  ZENTORCH_CHECK(weight.dim() == 2, "weight must be 2D, got ", weight.dim(),
+                 "D");
+  if (weight.stride(1) == 1 && weight.stride(0) == weight.size(1)) {
+    return {weight.size(0), weight.size(1)};
+  }
+  ZENTORCH_CHECK(weight.stride(0) == 1 && weight.stride(1) == weight.size(0),
+                 "weight must be the int32 [N, K/8] tensor returned by "
+                 "zentorch_woq_repack_weight, or its transposed [K/8, N] "
+                 "view; got sizes [",
+                 c10::Join(", ", weight.sizes()), "] and strides [",
+                 c10::Join(", ", weight.strides()), "]");
+  return {weight.size(1), weight.size(0)};
+}
+
+// ZenDNN reads weight_scales and weight_zero_points by their sizes only, so
+// both must be contiguous [K/group_size, N]. Checked only with
+// ZENTORCH_ENABLE_CHECKS=1.
+void check_woq_scales(
+    const torch::stable::Tensor &weight_scales,
+    const std::optional<torch::stable::Tensor> &weight_zero_points,
+    std::string_view zentorch_op_name) {
+  if (!zentorch_checks_enabled()) {
+    return;
+  }
+  ZENTORCH_CHECK(weight_scales.dim() == 2, zentorch_op_name,
+                 ": weight_scales must be 2D [K/group_size, N], got ",
+                 weight_scales.dim(), "D");
+  check_contiguous(weight_scales, zentorch_op_name, "weight_scales");
+  if (weight_zero_points.has_value()) {
+    ZENTORCH_CHECK(weight_zero_points->dim() == 2, zentorch_op_name,
+                   ": weight_zero_points must be 2D [K/group_size, N], got ",
+                   weight_zero_points->dim(), "D");
+    check_contiguous(*weight_zero_points, zentorch_op_name,
+                     "weight_zero_points");
+    ZENTORCH_CHECK(weight_zero_points->size(0) == weight_scales.size(0) &&
+                       weight_zero_points->size(1) == weight_scales.size(1),
+                   zentorch_op_name, ": weight_zero_points sizes [",
+                   c10::Join(", ", weight_zero_points->sizes()),
+                   "] must match weight_scales sizes [",
+                   c10::Join(", ", weight_scales.sizes()), "]");
+  }
+}
+
+} // namespace
+
 void zentorch_woq_linear_impl(
     const torch::stable::Tensor &input, const torch::stable::Tensor &weight,
     const std::optional<torch::stable::Tensor> &bias,
@@ -35,19 +99,21 @@ void zentorch_woq_linear_impl(
   ZENTORCH_LOG(INFO) << "post_op_ids size: " << post_op_ids.size();
   ZENTORCH_LOG(INFO) << "post_op_buffers size: " << post_op_buffers.size();
 
-  // The weight tensor must be int32 with a transposed shape of [K/8, N],
-  // where each int32 packs 8 int4 values. Transposition of the weight tensor,
-  // as well as arranging weight_scales and weight_zero_points contiguously,
-  // is performed in op_replacements_new.py during graph passes.
   ZENTORCH_CHECK(weight.scalar_type() == c10::kInt,
                  "weight must have dtype int32, got ", weight.scalar_type());
-  ZENTORCH_CHECK(weight.dim() == 2, "weight must be 2D, got ", weight.dim(),
-                 "D");
-  ZENTORCH_CHECK(weight_scales.size(1) == weight.size(1),
-                 "weight_scales dim 1 (", weight_scales.size(1),
-                 ") must match weight dim 1 (", weight.size(1), ")");
+  const auto [N, K_packed] = get_woq_weight_dims(weight);
+  ZENTORCH_CHECK(weight_scales.size(1) == N, "weight_scales dim 1 (",
+                 weight_scales.size(1), ") must match the weight's N (", N,
+                 "); a contiguous copy of the transposed [K/8, N] view is "
+                 "read as [N, K/8]");
   constexpr int kInt4PackedPerInt32 = 8; // 8 int4 values packed per int32
-  const auto unpackedK = weight.size(0) * kInt4PackedPerInt32;
+  const auto unpackedK = K_packed * kInt4PackedPerInt32;
+  ZENTORCH_CHECK(input.size(1) == unpackedK, "input K (", input.size(1),
+                 ") must match the weight's K (", unpackedK, ")");
+  const auto num_groups = weight_scales.size(0);
+  ZENTORCH_CHECK(num_groups > 0 && unpackedK % num_groups == 0,
+                 "weight_scales dim 0 (", num_groups,
+                 ") must be a divisor of K (", unpackedK, ")");
 
   // TODO: Consider moving weight_dtype selection to graph pass level.
   // Use u4 for unsigned int4 weights (asymmetric: zero_points provided),
@@ -62,10 +128,9 @@ void zentorch_woq_linear_impl(
   const bool use_zendnnl_direct_kernel = static_cast<bool>(int_env_value);
   if (use_zendnnl_direct_kernel) {
     // Get dimensions at runtime (cannot use constexpr)
-    // Weight is packed format [K/8, N] (transposed), unpacked is [K, N]
+    // Weight is packed format [N, K/8]; unpacked it is [N, K], used as B^T.
     const auto M = input.size(0);
     const auto K = input.size(1);
-    const auto N = weight.size(1);
 
     zendnnl::lowoha::matmul::matmul_quantization_params_t quantization_params{};
 
@@ -106,15 +171,15 @@ void zentorch_woq_linear_impl(
     // Get actual tensor strides
     // For row-major layout ('r'), leading dimension is the number of columns
     // lda = stride in first dimension for input (row-major)
-    // ldb = stride in second dimension for weight (column-major packed tensor)
+    // ldb = K: the weight is [N, K] row-major, passed with transB = true
     // ldc = stride in first dimension for result (row-major)
     const auto lda = input.stride(0);
     const auto ldb = unpackedK;
     const auto ldc = N;
 
     status = zendnnl::lowoha::matmul::matmul_direct(
-        'r', is_transposed(input), is_transposed(weight), M, N, K,
-        1.0f /* alpha */, input.data_ptr(), lda, weight.data_ptr(), ldb,
+        'r', is_transposed(input), true /* transB */, M, N, K, 1.0f /* alpha */,
+        input.data_ptr(), lda, weight.data_ptr(), ldb,
         bias.has_value() ? bias->data_ptr() : nullptr, 0.0f /* beta */,
         result.data_ptr(), ldc, true /* is_weights_const (required for WOQ) */,
         batch_params, params);
@@ -151,7 +216,7 @@ void zentorch_woq_linear_impl(
       weight.data_ptr(), weight_dtype, woq_weight, "woq_weight",
       false /* is_weight_prepacked */,
       {static_cast<size_t>(unpackedK),
-       static_cast<size_t>(weight.size(1))} /* tensor_sizes */,
+       static_cast<size_t>(N)} /* tensor_sizes */,
       {1UL, static_cast<size_t>(unpackedK)} /* tensor_strides */,
       {} /* tensor_aligned_sizes */,
       static_cast<int64_t>(weight.numel() * 4) /* nbytes */,
@@ -200,9 +265,11 @@ void zentorch_woq_linear_unary_out(
   ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
                      << "Executing function: " << __FUNCTION__;
 
+  check_woq_scales(weight_scales, weight_zero_points, zentorch_op_name);
+  const int64_t n = weight_scales.size(1);
   // Validate the caller-supplied `out` (shape/contiguity) before viewing it;
   // gated behind ZENTORCH_ENABLE_CHECKS.
-  check_matmul_out_tensor(input, weight.size(weight.dim() - 1), out);
+  check_matmul_out_tensor(input, n, out);
 
   // `input` is viewed as 2d for matmul computation.
   check_contiguous(input, zentorch_op_name);
@@ -230,9 +297,11 @@ torch::stable::Tensor zentorch_woq_linear_unary(
   ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
                      << "Executing function: " << __FUNCTION__;
 
+  check_woq_scales(weight_scales, weight_zero_points, zentorch_op_name);
+  const int64_t n = weight_scales.size(1);
   // `result` tensor's dtype will be same as input dtype.
   torch::stable::Tensor result =
-      create_linear_and_matmul_output_tensor(input, weight);
+      torch::stable::new_empty(input, get_matmul_output_sizes(input, n));
 
   zentorch_woq_linear_unary_out<fuse>(input, weight, weight_scales,
                                       weight_zero_points, bias,
@@ -254,7 +323,9 @@ void zentorch_woq_linear_unary_binary_out(
   ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
                      << "Executing function: " << __FUNCTION__;
 
-  check_matmul_out_tensor(input, weight.size(weight.dim() - 1), out);
+  check_woq_scales(weight_scales, weight_zero_points, zentorch_op_name);
+  const int64_t n = weight_scales.size(1);
+  check_matmul_out_tensor(input, n, out);
 
   // `input` is viewed as 2d for matmul computation.
   check_contiguous(input, zentorch_op_name);
@@ -285,9 +356,11 @@ inline torch::stable::Tensor zentorch_woq_linear_unary_binary(
   ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
                      << "Executing function: " << __FUNCTION__;
 
+  check_woq_scales(weight_scales, weight_zero_points, zentorch_op_name);
+  const int64_t n = weight_scales.size(1);
   // `result` tensor's dtype will be same as input dtype.
   torch::stable::Tensor result =
-      create_linear_and_matmul_output_tensor(input, weight);
+      torch::stable::new_empty(input, get_matmul_output_sizes(input, n));
 
   zentorch_woq_linear_unary_binary_out<fuse1, fuse2>(
       input, weight, weight_scales, weight_zero_points, binary_input, bias,
@@ -309,7 +382,9 @@ void zentorch_woq_linear_binary_binary_out(
   ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
                      << "Executing function: " << __FUNCTION__;
 
-  check_matmul_out_tensor(input, weight.size(weight.dim() - 1), out);
+  check_woq_scales(weight_scales, weight_zero_points, zentorch_op_name);
+  const int64_t n = weight_scales.size(1);
+  check_matmul_out_tensor(input, n, out);
 
   // `input` is viewed as 2d for matmul computation.
   check_contiguous(input, zentorch_op_name);
@@ -343,9 +418,11 @@ inline torch::stable::Tensor zentorch_woq_linear_binary_binary(
   ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
                      << "Executing function: " << __FUNCTION__;
 
+  check_woq_scales(weight_scales, weight_zero_points, zentorch_op_name);
+  const int64_t n = weight_scales.size(1);
   // `result` tensor's dtype will be same as input dtype.
   torch::stable::Tensor result =
-      create_linear_and_matmul_output_tensor(input, weight);
+      torch::stable::new_empty(input, get_matmul_output_sizes(input, n));
 
   zentorch_woq_linear_binary_binary_out<fuse1, fuse2>(
       input, weight, weight_scales, weight_zero_points, binary1_input,
@@ -380,14 +457,6 @@ zentorch_woq_repack_weight(const torch::stable::Tensor &unpacked_weight) {
   int32_t *packed_rowwise_data =
       weight_packed_rowwise.mutable_data_ptr<int32_t>();
 
-  // Order map that matches zendnnl's expected byte layout
-  // Original int8 packing: (even_col << 4) | odd_col
-  // So within each byte: upper nibble = even col, lower nibble = odd col
-  // For int32 (4 bytes), we need to swap pairs: [1,0,3,2,5,4,7,6]
-  // This ensures byte 0 has (col0 << 4) | col1, byte 1 has (col2 << 4) | col3,
-  // etc.
-  constexpr int order_map[pack_num] = {0, 1, 2, 3, 4, 5, 6, 7};
-
   // Process each row independently (parallelized)
   torch::stable::parallel_for(0, N, 0, [&](int64_t begin, int64_t end) {
     for (const auto n : c10::irange(begin, end)) {
@@ -403,10 +472,10 @@ zentorch_woq_repack_weight(const torch::stable::Tensor &unpacked_weight) {
         int32_t packed = 0;
         int base_col = c * pack_num;
 
-        // Pack 8 int4 values using the reorder map
-        // Each value is shifted by (i * 4) bits
+        // Nibble i of the int32 holds column i: on little-endian, the packed
+        // s4 byte stream zendnnl reads.
         for (int i = 0; i < pack_num; i++) {
-          int8_t val = row_src[base_col + order_map[i]];
+          int8_t val = row_src[base_col + i];
           // Mask to 4 bits and shift to correct position
           packed |= static_cast<int32_t>(val & 0x0F) << (i * 4);
         }

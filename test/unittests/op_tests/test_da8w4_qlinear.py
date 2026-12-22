@@ -163,6 +163,40 @@ class Test_DA8W4_DynamicQuantLinear(WOQTestCase):
             )
 
     @torch.inference_mode()
+    def test_single_packed_weight_feeds_both_ops(self):
+        """One repack result feeds zentorch_woq_linear and dynamic_qlinear."""
+        if not torch.ops.zentorch.zentorch_is_avx512_supported():
+            self.skipTest("AVX512 not supported")
+
+        n, k, group_size, m = 64, 256, 64, 8
+        gen = torch.Generator().manual_seed(11)
+        weight = torch.randn(n, k, generator=gen)
+        x = torch.randn(m, k, generator=gen).to(torch.bfloat16)
+        w_s4, scales, dq_weight = self._quantize_weight_per_group_s4(
+            weight, group_size
+        )
+        packed = torch.ops.zentorch.zentorch_woq_repack_weight(w_s4)
+        self.assertEqual(packed.dtype, torch.int32)
+        self.assertEqual(tuple(packed.shape), (n, k // 8))
+        self._packed_keepalive.append(packed)
+
+        # W4A16: bf16 activation x s4 weight.
+        out_woq = torch.ops.zentorch.zentorch_woq_linear(
+            x, packed, scales.to(torch.bfloat16), None, None
+        )
+        ref_woq = torch.matmul(x.float(), dq_weight.t())
+        self.assertEqual(ref_woq, out_woq.float(), atol=5e-2, rtol=5e-2)
+
+        # DA8W4: dynamic s8 activation x the same s4 weight.
+        out_da8w4 = torch.ops.zentorch.zentorch_dynamic_qlinear(
+            x, packed, scales.to(torch.bfloat16), None
+        )
+        ref_da8w4 = torch.matmul(
+            self._qdq_src(x.float(), dim=1), dq_weight.t()
+        )
+        self.assertEqual(ref_da8w4, out_da8w4.float(), atol=5e-2, rtol=5e-2)
+
+    @torch.inference_mode()
     def test_da8w4_prepack_rejects_bad_input(self):
         packed = torch.zeros(32, 16, dtype=torch.int32)  # N=32, K=128
         op = torch.ops.zentorch.zentorch_weight_prepack_for_s4_linear

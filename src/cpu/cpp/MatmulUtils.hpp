@@ -152,16 +152,11 @@ get_matmul_output_sizes(const torch::stable::Tensor &tensor1, const int64_t n) {
 }
 
 // this function returns the output size for matrix multiplication of two
-// tensors - tensor1 @ tensor2, where tensor2 is laid out as [.., K, N]. Its
-// remaining linear user is WOQ linear, whose packed weight is [K, N]. If
-// tensor2 is packed on the last dim it will support the unpacking the size of
-// last dim of tensor2
+// tensors - tensor1 @ tensor2, where tensor2 is laid out as [.., K, N].
 inline std::vector<int64_t>
 get_matmul_and_linear_output_sizes(const torch::stable::Tensor &tensor1,
-                                   const torch::stable::Tensor &tensor2,
-                                   const int64_t unpacking_ratio = 1) {
-  return get_matmul_output_sizes(tensor1, tensor2.size(tensor2.dim() - 1) *
-                                              unpacking_ratio);
+                                   const torch::stable::Tensor &tensor2) {
+  return get_matmul_output_sizes(tensor1, tensor2.size(tensor2.dim() - 1));
 }
 
 // mat2 is multiplied as a [.., k, n] matrix, whatever its own layout is.

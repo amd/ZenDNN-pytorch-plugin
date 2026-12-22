@@ -3,6 +3,7 @@
 # All rights reserved.
 # ******************************************************************************
 
+import os
 import unittest
 import torch
 from torch import nn
@@ -24,6 +25,10 @@ from unittest_utils import (  # noqa: 402
     DataTypes,
     Range,
 )
+
+# The scale and zero-point checks run only with ZENTORCH_ENABLE_CHECKS=1, which
+# zentorch reads once at startup.
+CHECKS_ENABLED = os.environ.get("ZENTORCH_ENABLE_CHECKS") == "1"
 
 
 # NOTE: Zentorch fused ops are compared against a torch.compile reference model so that
@@ -124,8 +129,13 @@ class Test_WOQLinear(WOQTestCase):
 
         # Run zentorch WOQ linear (expects scale as (out_features, 1))
         zentorch_result = torch.ops.zentorch.zentorch_woq_linear(
-            input, packed_weight.transpose(0, 1), scale.transpose(0, 1), None, bias
+            input, packed_weight, scale.transpose(0, 1), None, bias
         )
+        # vLLM's W4A16 kernel passes the transposed [K/8, N] view of the same bytes.
+        zentorch_result_t = torch.ops.zentorch.zentorch_woq_linear(
+            input, packed_weight.t(), scale.transpose(0, 1), None, bias
+        )
+        self.assertEqual(zentorch_result_t, zentorch_result, atol=0, rtol=0)
         # Run PyTorch linear with dequantized weight
         pytorch_result = torch.nn.functional.linear(input, dq_weight.to(woq_dtype), bias)
 
@@ -134,6 +144,39 @@ class Test_WOQLinear(WOQTestCase):
             torch.allclose(zentorch_result, pytorch_result, rtol=1e-3, atol=1e-3),
             "Zentorch WOQ result does not match PyTorch DQ result.",
         )
+
+    # N == K/8 (K = 128, N = 16) is the shape where a contiguous copy of the
+    # transposed view has the strides of the [N, K/8] repack output.
+    @WOQTestCase.hypothesis_params_woq_itr(
+        dtype_opt_list=woq_dtypes,
+        batch_opt_list=batch_opt,
+        in_features_opt_list=[128],
+        out_features_opt_list=[16],
+        bias_opt_list=woq_bias_opt,
+        input_dim_opt_list=input_dim_opt,
+    )
+    @torch.inference_mode()
+    def test_woq_linear_square_accuracy(self):
+        """Both weight layouts against the dequant reference when N == K/8."""
+        input = self.data.woq_input
+        bias = self.data.woq_bias
+        quantized_weight, scale, _ = self.quantize_weight(self.data.woq_weight)
+        packed_weight = torch.ops.zentorch.zentorch_woq_repack_weight(
+            quantized_weight
+        )
+        self.assertEqual(packed_weight.size(0), packed_weight.size(1))
+        woq_dtype = DataTypes.get_torch_type(self.data.dtype)
+        dq_weight = quantized_weight.to(woq_dtype) * scale
+        pytorch_result = torch.nn.functional.linear(input, dq_weight.to(woq_dtype), bias)
+
+        for name, weight in (("[N, K/8]", packed_weight), ("[K/8, N] view", packed_weight.t())):
+            zentorch_result = torch.ops.zentorch.zentorch_woq_linear(
+                input, weight, scale.transpose(0, 1), None, bias
+            )
+            self.assertTrue(
+                torch.allclose(zentorch_result, pytorch_result, rtol=1e-3, atol=1e-3),
+                f"Zentorch WOQ result with the {name} weight does not match PyTorch DQ result.",
+            )
 
     def _woq_setup(self, bias=False):
         """Create packed weight, scales, and reference dq_weight from pre-created tensors."""
@@ -146,10 +189,9 @@ class Test_WOQLinear(WOQTestCase):
             quantized_weight
         )
         woq_dtype = DataTypes.get_torch_type(self.data.dtype)
-        packed_weight_t = packed_weight.transpose(0, 1)
         scale_t = scale.transpose(0, 1).contiguous()
         dq_weight = quantized_weight.to(woq_dtype) * scale.to(woq_dtype)
-        return input_t, packed_weight_t, scale_t, dq_weight, bias_t
+        return input_t, packed_weight, scale_t, dq_weight, bias_t
 
     def _assert_woq_fused_output_sanity(self, result, op_name):
         """Assert fused WOQ op output has correct shape, dtype, and finite values."""
@@ -175,9 +217,9 @@ class Test_WOQLinear(WOQTestCase):
     @torch.inference_mode()
     def test_woq_linear_gelu_tanh_accuracy(self):
         """Test accuracy of WOQ linear + GELU(tanh) against dq linear + gelu(tanh)."""
-        input_t, packed_weight_t, scale_t, dq_weight, bias_t = self._woq_setup(bias=self.data.with_bias)
+        input_t, packed_weight, scale_t, dq_weight, bias_t = self._woq_setup(bias=self.data.with_bias)
         zentorch_result = torch.ops.zentorch.zentorch_woq_linear_gelu_tanh(
-            input_t, packed_weight_t, scale_t, None, bias_t
+            input_t, packed_weight, scale_t, None, bias_t
         )
         woq_dtype = DataTypes.get_torch_type(self.data.dtype)
 
@@ -203,9 +245,9 @@ class Test_WOQLinear(WOQTestCase):
     @torch.inference_mode()
     def test_woq_linear_gelu_erf_accuracy(self):
         """Test accuracy of WOQ linear + GELU(erf) against dq linear + gelu(none)."""
-        input_t, packed_weight_t, scale_t, dq_weight, bias_t = self._woq_setup(bias=self.data.with_bias)
+        input_t, packed_weight, scale_t, dq_weight, bias_t = self._woq_setup(bias=self.data.with_bias)
         zentorch_result = torch.ops.zentorch.zentorch_woq_linear_gelu_erf(
-            input_t, packed_weight_t, scale_t, None, bias_t
+            input_t, packed_weight, scale_t, None, bias_t
         )
         woq_dtype = DataTypes.get_torch_type(self.data.dtype)
 
@@ -231,13 +273,12 @@ class Test_WOQLinear(WOQTestCase):
     @torch.inference_mode()
     def test_woq_linear_mul_add_accuracy(self):
         """Test accuracy of WOQ linear + mul + add against dq linear then (out * mul) + add."""
-        input_t, packed_weight_t, scale_t, dq_weight, bias_t = self._woq_setup(bias=self.data.with_bias)
+        input_t, packed_weight, scale_t, dq_weight, bias_t = self._woq_setup(bias=self.data.with_bias)
         mul_input = self.data.woq_mul_input
         add_input = self.data.woq_add_input
         zentorch_result = torch.ops.zentorch.zentorch_woq_linear_mul_add(
-            input_t, packed_weight_t, scale_t, None, mul_input, add_input, bias_t
+            input_t, packed_weight, scale_t, None, mul_input, add_input, bias_t
         )
-
         woq_dtype = DataTypes.get_torch_type(self.data.dtype)
         bias_ref = bias_t.float() if bias_t is not None else None
         dq_output = torch.nn.functional.linear(input_t.float(), dq_weight.float(), bias_ref)
@@ -260,11 +301,11 @@ class Test_WOQLinear(WOQTestCase):
     @torch.inference_mode()
     def test_woq_linear_add_add_accuracy(self):
         """Test accuracy of WOQ linear + add + add against dq linear then out + add + add_2."""
-        input_t, packed_weight_t, scale_t, dq_weight, bias_t = self._woq_setup(bias=self.data.with_bias)
+        input_t, packed_weight, scale_t, dq_weight, bias_t = self._woq_setup(bias=self.data.with_bias)
         add_input = self.data.woq_add_input
         add_input_2 = self.data.woq_add_input_2
         zentorch_result = torch.ops.zentorch.zentorch_woq_linear_add_add(
-            input_t, packed_weight_t, scale_t, None, add_input, add_input_2, bias_t
+            input_t, packed_weight, scale_t, None, add_input, add_input_2, bias_t
         )
         woq_dtype = DataTypes.get_torch_type(self.data.dtype)
 
@@ -277,6 +318,56 @@ class Test_WOQLinear(WOQTestCase):
             torch.allclose(zentorch_result, pytorch_result, rtol=self._fused_rtol, atol=self._fused_atol),
             "zentorch_woq_linear_add_add does not match dq linear then out + add + add_2.",
         )
+
+    @torch.inference_mode()
+    def test_woq_linear_rejects_strided_weight(self):
+        n, k = 64, 256
+        w_s4 = torch.randint(-8, 8, (n, 2 * k), dtype=torch.int8)
+        packed = torch.ops.zentorch.zentorch_woq_repack_weight(w_s4)[:, ::2]
+        scales = torch.ones(k // 64, n, dtype=torch.bfloat16)
+        x = torch.randn(4, k, dtype=torch.bfloat16)
+        with self.assertRaisesRegex(RuntimeError, "transposed \\[K/8, N\\]"):
+            torch.ops.zentorch.zentorch_woq_linear(x, packed, scales, None, None)
+
+    @unittest.skipUnless(CHECKS_ENABLED, "Set ZENTORCH_ENABLE_CHECKS=1 before running")
+    @torch.inference_mode()
+    def test_woq_linear_rejects_bad_scales(self):
+        n, k, groups = 64, 256, 4
+        packed = torch.ops.zentorch.zentorch_woq_repack_weight(
+            torch.randint(-8, 8, (n, k), dtype=torch.int8)
+        )
+        scales = torch.ones(groups, n, dtype=torch.bfloat16)
+        x = torch.randn(4, k, dtype=torch.bfloat16)
+        cases = (  # (expected error, weight_scales, weight_zero_points)
+            ("weight_scales must be 2D", scales.reshape(-1), None),
+            ("weight_scales must be contiguous", scales.t().contiguous().t(), None),
+            ("weight_zero_points must be 2D", scales, torch.zeros(groups * n, dtype=torch.int8)),
+            ("weight_zero_points must be contiguous", scales, torch.zeros(n, groups, dtype=torch.int8).t()),
+            ("weight_zero_points sizes .* must match weight_scales sizes", scales,
+             torch.zeros(groups, n // 2, dtype=torch.int8)),
+        )
+        for error, weight_scales, weight_zero_points in cases:
+            with self.subTest(error=error), self.assertRaisesRegex(RuntimeError, error):
+                torch.ops.zentorch.zentorch_woq_linear(
+                    x, packed, weight_scales, weight_zero_points, None
+                )
+
+    @torch.inference_mode()
+    def test_woq_linear_rejects_bad_input(self):
+        """Checked regardless of ZENTORCH_ENABLE_CHECKS."""
+        n, k = 64, 256
+        w_s4 = torch.randint(-8, 8, (n, k), dtype=torch.int8)
+        packed = torch.ops.zentorch.zentorch_woq_repack_weight(w_s4)
+        scales = torch.ones(4, n, dtype=torch.bfloat16)
+        x = torch.randn(4, k, dtype=torch.bfloat16)
+        op = torch.ops.zentorch.zentorch_woq_linear
+        with self.assertRaisesRegex(RuntimeError, "input K \\(264\\) must match the weight's K \\(256\\)"):
+            op(torch.randn(4, k + 8, dtype=torch.bfloat16), packed, scales, None, None)
+        with self.assertRaisesRegex(RuntimeError, "must be a divisor of K"):
+            op(x, packed, torch.ones(3, n, dtype=torch.bfloat16), None, None)
+        # A contiguous copy of the transposed view is read as [N, K/8].
+        with self.assertRaisesRegex(RuntimeError, "contiguous copy of the transposed"):
+            op(x, packed.t().contiguous(), scales, None, None)
 
 
 if __name__ == "__main__":

@@ -938,7 +938,8 @@ def meta_zentorch_woq_linear(
     zentorch_op_name="zentorch::zentorch_woq_linear",
 ):
     out_dim = list(input.size())
-    out_dim[-1] = weight.shape[1]
+    # weight_scales is [G, N]; the weight may be either view.
+    out_dim[-1] = weight_scales.shape[-1]
     return input.new_empty(out_dim, dtype=input.dtype)
 
 
