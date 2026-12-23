@@ -434,10 +434,12 @@ GUIDELLM_RATES="[32,64,128,256]" GUIDELLM_MAX_SECONDS="32:600,64:800,128:1100,25
   scripts/run_sweep.sh -N 3 -m "meta-llama/Llama-3.1-8B-Instruct | llama31-8b"
 ```
 
-Size each window so every stream finishes at least 3 requests:
-`3 x request_latency` at that concurrency, plus the warm-up (10 % of the window)
-and cool-down (30 s). `--dry-run` prints the resolved window per rate and the
-total benchmark time. A malformed map entry fails pre-flight.
+For the Turin SI pods use the [Real-time](RECOMMENDED_SETTINGS.md#real-time-windows)
+or [BatchMode](RECOMMENDED_SETTINGS.md#batchmode-windows) windows calibrated for
+the dashboard's **All Requests** output tok/s. For a new latency ladder, start
+with `3 x request_latency` at each concurrency plus warm-up (10% of the window)
+and cool-down (30 s), then check the completed sample count. `--dry-run` prints
+the resolved window per rate and total budget. A malformed map fails pre-flight.
 
 `max_duration` is run-wide in GuideLLM, so a map runs **one GuideLLM invocation
 per rate**. They share one results directory (a run id fixed by `run_sweep.sh`)

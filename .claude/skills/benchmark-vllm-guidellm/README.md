@@ -177,36 +177,75 @@ dashboard and every extract script read it unchanged. Needs GuideLLM v0.7+.
 See [SKILL.md](SKILL.md#stage-5-load-parameters) for how to size the windows and
 what the merge guarantees for result collection.
 
-#### Real-time levels and the window
+#### What counts toward dashboard output tok/s
 
-At the low concurrency of a real-time level, the streams finish their requests
-in rounds. GuideLLM stops at its first request event after the window and
-cancels the requests still in flight, and its `successful` output tok/s leaves
-those out. A round that ends just before or just after the window therefore
-moves in or out of that figure, and a speed change of a few percent can move it
-by 20-30%. The real-time windows in
-[RECOMMENDED_SETTINGS.md](RECOMMENDED_SETTINGS.md#real-time-windows) keep the
-stop away from the round ends where the runs allow it; the Turin SI pods ones
-come from the 12 and 19 Dec 2026 weekly runs and the 15-17 Dec 2026 nightly runs
-on the pods. Many levels still move by about one round (5-25%) at any window up
-to 600 s, so compare runs on GuideLLM's `total` output tok/s, which also counts
-the tokens of the cancelled requests and is the perf dashboard's figure, not on
-`successful` alone.
+For [Real-time](RECOMMENDED_SETTINGS.md#real-time-windows) and
+[BatchMode](RECOMMENDED_SETTINGS.md#batchmode-windows), use the **Output Tokens
+Per Sec** mean under **Server Throughput Statistics (All Requests)** in
+`guidellm.log`. This is `metrics.output_tokens_per_second.total.mean` in
+`benchmarks.json`, not completed-only throughput or input plus output tokens.
 
-#### BatchMode rounds and the window
+For these concurrent GuideLLM 0.7.2 runs, let `W` be `GUIDELLM_MAX_SECONDS`
+and measure times from scheduler start:
 
-At 32 requests in flight, the BatchMode requests (1024 tokens in and out) start
-and finish together, in rounds. No request starts or finishes between a round's
-first tokens and its end, so GuideLLM stops at the end of the round in progress
-when the window ends, and cancels that round's requests a few tokens before
-they finish: `total` output tok/s counts their tokens, `successful` does not.
-The window therefore sets how many rounds a run has, and a window close to a
-round end lets a speed change of a few percent add or drop a whole round. The
-shared BatchMode windows end 2.8-3.0 rounds into many runs on the Turin SI
-pods, so the pods have their own windows in
-[RECOMMENDED_SETTINGS.md](RECOMMENDED_SETTINGS.md#batchmode-windows). Each ends
-in the middle of the round in which the run ended in the 19 Dec 2026 weekly, so
-a run keeps its length.
+1. **Stop:** `W` is a time budget, not a hard token cutoff. GuideLLM can pass
+   it before the next scheduler update and cancel requests still in flight.
+   The request cap (100000 by default) did not bind in these runs.
+2. **Select requests:** keep a request if it starts at or before `W - 30 s`
+   and ends at or after `0.1 × W`. A later start contributes nothing, even
+   when another request keeps the run alive. The cutoff does not move with
+   the actual stop.
+3. **Calculate the rate:** sum all output tokens from selected requests,
+   including partial output from cancellations. Do not clip tokens to the
+   measurement interval. Divide by the span from the earliest selected first
+   token to the latest selected last token (request end if no last token).
+
+For example, W4A16 Qwen3.8-27B at concurrency 4 with `W = 300 s` stopped at
+307.37 s. All 12 requests overlapped `[30, 270]`. The dashboard rate was
+`(9 × 512 + 3 × 511) / (307.37 − 5.64) = 20.35 tok/s` before log rounding.
+`9 × 512 / 301.73 = 15.27` ignores three cancelled requests. In BatchMode,
+a second round starting at 900 s can likewise count even if it finishes
+after 1200 s; a third round starting after the 1170 s cutoff cannot.
+
+#### Choosing Turin SI pod windows
+
+The aim is to limit how much **request selection** changes the reported
+rate, not to pick the highest observed rate. For example, at `W = 360 s`
+the normal start cutoff is 330 s. In a replay of W4A16 Qwen3.8-27B at
+concurrency 4, stretching request times by 6.25% moves the projected
+fourth round's starts to 327.93–328.49 s.
+A cutoff just 2 s early would keep only one of four. At `W = 390 s` even
+the early cutoff (358 s) keeps all four.
+
+For the Dec 2026 single-pod replay, use 30 s steps: 360–600 s for Real-time
+and up to 180 s either side of the previous BatchMode window (minimum 300 s).
+For each model, precision and concurrency:
+
+- Scale request times by 0.93–1.07 and shift each measurement boundary
+  independently by −5, −2, 0, +2 or +5 s. Check both a 0.25% grid and the
+  intervals between scheduler events and request eligibility changes.
+- Estimate the stop from request starts, first tokens and completions. Reuse
+  recorded counts at the observed stop. For missing events, repeat the last
+  full round and estimate partial output both uniformly and with most tokens
+  decoded while all streams are active. Recompute the selected set and span.
+- Remove the expected speed change by multiplying each rate by its time
+  scale. Score each trace and estimate separately by `max / min − 1` over
+  timing scenarios, then take the worst score. Keep a window scoring ≤5%;
+  otherwise prefer the nearest one at ≤5%. If none qualifies, change only
+  for a reduction of at least two percentage points, preferring a nearby
+  window within half a point of the best score.
+
+Compared with the previous pod windows, the number of configurations above
+5% in this replay fell from 116 to 75 of 155 Real-time levels and from 15
+to 0 of 60 BatchMode runs. The worst estimated spread fell from 27.8% to
+12.2% and from 26.0% to 4.0%, respectively. The tradeoff is a 31% larger
+sum of Real-time budgets and a 0.5% larger BatchMode budget across those
+configurations. These sums are not wall-clock predictions.
+
+Recheck with fresh traces after changing hardware, scheduling, token lengths
+or GuideLLM versions. The replay does not guarantee a particular rate or
+latency sample count. Jenkins jobs with their own window settings must apply
+the values separately.
 
 #### Running normal vs quantized models
 
