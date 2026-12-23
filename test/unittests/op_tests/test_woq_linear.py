@@ -178,6 +178,55 @@ class Test_WOQLinear(WOQTestCase):
                 f"Zentorch WOQ result with the {name} weight does not match PyTorch DQ result.",
             )
 
+    @staticmethod
+    def _quantize_weight_per_group_u4(weight, group_size):
+        """Asymmetric per-group uint4 quantization of a [N, K] weight, as vLLM's
+        uint4 W4A16 kernel passes it: values in [0, 15] (int8 [N, K]), float32
+        scales and int8 zero points, both [G, N], and the [N, K] float32
+        dequantized weight."""
+        n, k = weight.shape
+        w = weight.float().reshape(n, k // group_size, group_size)
+        w_min, w_max = w.amin(dim=2), w.amax(dim=2)
+        scale = ((w_max - w_min) / 15).clamp(min=1e-8)
+        zero_point = torch.clamp(torch.round(-w_min / scale), 0, 15)
+        q = torch.clamp(torch.round(w / scale.unsqueeze(2)) + zero_point.unsqueeze(2), 0, 15)
+        dq_weight = ((q - zero_point.unsqueeze(2)) * scale.unsqueeze(2)).reshape(n, k)
+        return (
+            q.reshape(n, k).to(torch.int8),
+            scale.t().contiguous(),
+            zero_point.to(torch.int8).t().contiguous(),
+            dq_weight,
+        )
+
+    @WOQTestCase.hypothesis_params_woq_itr(
+        dtype_opt_list=woq_dtypes,
+        batch_opt_list=batch_opt,
+        in_features_opt_list=in_features_opt,
+        out_features_opt_list=out_features_opt,
+        bias_opt_list=woq_bias_opt,
+        input_dim_opt_list=input_dim_opt,
+        group_size_opt_list=[16, 32],
+    )
+    @torch.inference_mode()
+    def test_woq_linear_asymmetric_accuracy(self):
+        """uint4 weight with per-group zero points, both weight layouts against
+        the dequant reference."""
+        input = self.data.woq_input
+        bias = self.data.woq_bias
+        quantized_weight, scales, zero_points, dq_weight = self._quantize_weight_per_group_u4(
+            self.data.woq_weight, self.data.group_size
+        )
+        packed_weight = torch.ops.zentorch.zentorch_woq_repack_weight(quantized_weight)
+        woq_dtype = DataTypes.get_torch_type(self.data.dtype)
+        pytorch_result = torch.nn.functional.linear(input, dq_weight.to(woq_dtype), bias)
+
+        for name, weight in (("[N, K/8]", packed_weight), ("[K/8, N] view", packed_weight.t())):
+            with self.subTest(weight=name):
+                zentorch_result = torch.ops.zentorch.zentorch_woq_linear(
+                    input, weight, scales, zero_points, bias
+                )
+                self.assertEqual(zentorch_result, pytorch_result, atol=1e-3, rtol=1e-3)
+
     def _woq_setup(self, bias=False):
         """Create packed weight, scales, and reference dq_weight from pre-created tensors."""
         input_t = self.data.woq_input
@@ -368,6 +417,132 @@ class Test_WOQLinear(WOQTestCase):
         # A contiguous copy of the transposed view is read as [N, K/8].
         with self.assertRaisesRegex(RuntimeError, "contiguous copy of the transposed"):
             op(x, packed.t().contiguous(), scales, None, None)
+
+    def _prepack(self, packed, group_size=0):
+        prepacked = torch.ops.zentorch.zentorch_weight_prepack_for_s4_linear(
+            packed, group_size, activation_dtype=torch.bfloat16
+        )
+        # The weight cache is keyed on the data pointer; keep the buffers alive.
+        self._keepalive = getattr(self, "_keepalive", []) + [packed, prepacked]
+        return prepacked
+
+    @WOQTestCase.hypothesis_params_woq_itr(
+        dtype_opt_list=woq_dtypes,
+        batch_opt_list=batch_opt,
+        in_features_opt_list=in_features_opt,
+        out_features_opt_list=out_features_opt,
+        bias_opt_list=woq_bias_opt,
+        input_dim_opt_list=input_dim_opt,
+    )
+    @torch.inference_mode()
+    def test_woq_linear_prepacked_accuracy(self):
+        """A prepacked weight gives the plain weight's result."""
+        input_t, packed, scale_t, dq_weight, bias_t = self._woq_setup(
+            bias=self.data.with_bias
+        )
+        prepacked = self._prepack(packed)
+        self.assertEqual(prepacked.shape, packed.shape)
+        self.assertEqual(prepacked.stride(), packed.stride())
+        self.assertEqual(prepacked.dtype, torch.int32)
+
+        op = torch.ops.zentorch.zentorch_woq_linear
+        plain = op(input_t, packed, scale_t, None, bias_t)
+        out = op(input_t, prepacked, scale_t, None, bias_t, is_weight_prepacked=True)
+        ref = torch.nn.functional.linear(input_t, dq_weight.to(input_t.dtype), bias_t)
+        self.assertEqual(out, plain, atol=1e-2, rtol=1e-2)
+        self.assertEqual(out, ref, atol=1e-2, rtol=1e-2)
+        # vLLM stores the transposed view.
+        out_t = op(
+            input_t, prepacked.t(), scale_t, None, bias_t, is_weight_prepacked=True
+        )
+        self.assertEqual(out_t, out, atol=0, rtol=0)
+
+    @WOQTestCase.hypothesis_params_woq_itr(
+        dtype_opt_list=woq_dtypes,
+        batch_opt_list=batch_opt,
+        in_features_opt_list=in_features_opt,
+        out_features_opt_list=out_features_opt,
+        bias_opt_list=[True],
+        input_dim_opt_list=input_dim_opt,
+        time_out=20000,
+    )
+    @torch.inference_mode()
+    def test_woq_linear_prepacked_fused(self):
+        """The fused variants read a prepacked weight too."""
+        input_t, packed, scale_t, _, bias_t = self._woq_setup(bias=True)
+        prepacked = self._prepack(packed)
+        add_1, add_2 = self.data.woq_add_input, self.data.woq_add_input_2
+        for name, extra in (("gelu_erf", ()), ("add_add", (add_1, add_2))):
+            op = getattr(torch.ops.zentorch, f"zentorch_woq_linear_{name}")
+            with self.subTest(op=name):
+                plain = op(input_t, packed, scale_t, None, *extra, bias_t)
+                out = op(
+                    input_t, prepacked, scale_t, None, *extra, bias_t,
+                    is_weight_prepacked=True,
+                )
+                self.assertEqual(
+                    out, plain, atol=self._fused_atol, rtol=self._fused_rtol
+                )
+
+    @torch.inference_mode()
+    def test_woq_linear_prepacked_prefill_per_group(self):
+        """Prefill-size M with a per-group scale."""
+        if not torch.ops.zentorch.zentorch_is_avx512_supported():
+            self.skipTest("AVX512 not supported")
+        n, k, gs, m = 256, 512, 128, 512
+        gen = torch.Generator().manual_seed(3)
+        w = torch.randn(n, k // gs, gs, generator=gen)
+        scale = (w.abs().amax(dim=2) / 8).clamp(min=1e-8)
+        q = torch.clamp(torch.round(w / scale.unsqueeze(2)), -8, 7)
+        dq = (q * scale.unsqueeze(2)).reshape(n, k)
+        packed = torch.ops.zentorch.zentorch_woq_repack_weight(
+            q.reshape(n, k).to(torch.int8)
+        )
+        prepacked = self._prepack(packed, gs)
+        scale_t = scale.t().contiguous()
+        x = torch.randn(m, k, generator=gen).to(torch.bfloat16)
+
+        op = torch.ops.zentorch.zentorch_woq_linear
+        plain = op(x, packed, scale_t, None, None)
+        out = op(x, prepacked, scale_t, None, None, is_weight_prepacked=True)
+        # Same kernel on the same bytes: bit-identical.
+        self.assertEqual(out, plain, atol=0, rtol=0)
+        # The outputs reach ~100, where bf16 alone rounds by up to 0.25.
+        ref = torch.matmul(x.float(), dq.t())
+        self.assertEqual(out.float(), ref, atol=2.5e-1, rtol=2e-2)
+
+    @unittest.skipUnless(CHECKS_ENABLED, "Set ZENTORCH_ENABLE_CHECKS=1 before running")
+    @torch.inference_mode()
+    def test_woq_linear_prepacked_rejects_bad_args(self):
+        n, k = 64, 256
+        packed = torch.ops.zentorch.zentorch_woq_repack_weight(
+            torch.randint(-8, 8, (n, k), dtype=torch.int8)
+        )
+        prepacked = self._prepack(packed)
+        scales = torch.ones(k // 64, n, dtype=torch.float32)
+        x = torch.randn(4, k, dtype=torch.bfloat16)
+        op = torch.ops.zentorch.zentorch_woq_linear
+        zp = torch.zeros(k // 64, n, dtype=torch.int8)
+        with self.assertRaisesRegex(RuntimeError, "cannot have weight_zero_points"):
+            op(x, prepacked, scales, zp, None, is_weight_prepacked=True)
+        with self.assertRaisesRegex(RuntimeError, "needs a bfloat16 input"):
+            op(x.float(), prepacked, scales, None, None, is_weight_prepacked=True)
+
+    @torch.inference_mode()
+    def test_woq_linear_prepacked_rejects(self):
+        """The prepack op's checks run regardless of ZENTORCH_ENABLE_CHECKS."""
+        n, k = 64, 256
+        packed = torch.ops.zentorch.zentorch_woq_repack_weight(
+            torch.randint(-8, 8, (n, k), dtype=torch.int8)
+        )
+        prepack = torch.ops.zentorch.zentorch_weight_prepack_for_s4_linear
+        bf16 = torch.bfloat16
+        with self.assertRaisesRegex(RuntimeError, "int32 \\[N, K/8\\]"):
+            prepack(packed.view(torch.int8), 64, activation_dtype=bf16)
+        with self.assertRaisesRegex(RuntimeError, "contiguous"):
+            prepack(packed.t(), 64, activation_dtype=bf16)
+        with self.assertRaisesRegex(RuntimeError, "activation_dtype"):
+            prepack(packed, 64, activation_dtype=torch.float32)
 
 
 if __name__ == "__main__":

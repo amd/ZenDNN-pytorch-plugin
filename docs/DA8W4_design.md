@@ -223,6 +223,29 @@ every call; the prepacked path does not. With the default weight cache, ZenDNN's
 custom-kernel route for W4A8 unpacks a prepacked weight again and caches its own
 copy, so prepack saves nothing there.
 
+W4A16 (bf16 activation) uses the same int32 `[N, K/8]` weight.
+`zentorch_weight_prepack_for_s4_linear(weight, group_size,
+activation_dtype=torch.bfloat16)` runs the bf16 × s4 blocked reorder, and
+`zentorch_woq_linear(..., is_weight_prepacked=True)` reads the result; the fused
+WOQ variants and their lowerings carry the flag. Only symmetric layers are
+prepacked: with `ZENTORCH_ENABLE_CHECKS=1`, a prepacked weight with zero points,
+or with a non-bf16 input, is rejected; by default it is not checked, and the
+vLLM patch enforces both at load time. A prepacked weight carries no metadata,
+so the op cannot check it: it must come from the bf16 prepack with the group
+size of `weight_scales`. Only ZenDNN's direct path (`USE_ZENDNN_MATMUL_DIRECT=1`,
+the default) reads a prepacked weight, with the blocked AOCL-DLP s4 kernel; with
+`USE_ZENDNN_MATMUL_DIRECT=0` a prepacked call raises. The plugin prepacks
+symmetric W4A16 layers with a bf16 activation and a group size of K or a
+multiple of 4 at load time, behind the same switch and gates as DA8W4, and
+stores the result in vLLM's transposed `[K/8, N]` view.
+
+Limitation: the prepack op takes a group size of K or a multiple of 4 for both
+activation types. That is the W4A8 constraint (the s8 dot product consumes K
+four values at a time); W4A16 needs less, since ZenDNN's bf16 prepack takes any
+group size and its GEMM needs K or an even group. A W4A16 layer whose group size
+is even but not a multiple of 4 therefore runs unprepacked. Common checkpoints
+use 32, 64 or 128.
+
 ## 7. vLLM Integration
 
 DA8W4 is wired into vLLM through `ZentorchWNA16LinearKernel`, selected by

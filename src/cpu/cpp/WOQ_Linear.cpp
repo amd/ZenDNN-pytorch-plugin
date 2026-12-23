@@ -84,7 +84,7 @@ void zentorch_woq_linear_impl(
     const std::optional<torch::stable::Tensor> &weight_zero_points,
     const std::vector<int64_t> &post_op_ids,
     const std::vector<torch::stable::Tensor> &post_op_buffers,
-    std::string zentorch_op_name) {
+    bool is_weight_prepacked, std::string zentorch_op_name) {
 
   ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
                      << "Executing function: " << __FUNCTION__;
@@ -106,7 +106,6 @@ void zentorch_woq_linear_impl(
                  weight_scales.size(1), ") must match the weight's N (", N,
                  "); a contiguous copy of the transposed [K/8, N] view is "
                  "read as [N, K/8]");
-  constexpr int kInt4PackedPerInt32 = 8; // 8 int4 values packed per int32
   const auto unpackedK = K_packed * kInt4PackedPerInt32;
   ZENTORCH_CHECK(input.size(1) == unpackedK, "input K (", input.size(1),
                  ") must match the weight's K (", unpackedK, ")");
@@ -121,6 +120,19 @@ void zentorch_woq_linear_impl(
   const auto weight_dtype = weight_zero_points.has_value()
                                 ? data_type_t::u4  // Asymmetric quantization
                                 : data_type_t::s4; // Symmetric quantization
+
+  // The prepack is symmetric s4, blocked for a bf16 activation. It carries no
+  // metadata: the weight must come from zentorch_weight_prepack_for_s4_linear
+  // with activation_dtype=bfloat16 and the group size of weight_scales, or the
+  // output is wrong without an error. The zero-point and input-dtype checks run
+  // only with ZENTORCH_ENABLE_CHECKS=1.
+  if (is_weight_prepacked && zentorch_checks_enabled()) {
+    ZENTORCH_CHECK(!weight_zero_points.has_value(), zentorch_op_name,
+                   ": a prepacked weight cannot have weight_zero_points");
+    ZENTORCH_CHECK(input.scalar_type() == c10::kBFloat16, zentorch_op_name,
+                   ": a prepacked weight needs a bfloat16 input, got ",
+                   input.scalar_type());
+  }
 
   status_t status;
   const int int_env_value =
@@ -162,6 +174,9 @@ void zentorch_woq_linear_impl(
     // Add quantization params to matmul params
     params.quant_params = quantization_params;
     params.plugin_op = zentorch_op_name;
+    if (is_weight_prepacked) {
+      params.mem_format_b = 'r';
+    }
     matmul_post_ops(params, result, post_op_ids, post_op_buffers);
     // Batch parameters
     zendnnl::lowoha::matmul::matmul_batch_params_t batch_params;
@@ -184,13 +199,19 @@ void zentorch_woq_linear_impl(
         result.data_ptr(), ldc, true /* is_weights_const (required for WOQ) */,
         batch_params, params);
 
-    ZENTORCH_CHECK(
-        status == status_t::success,
-        "matmul_direct execution failed for zentorch_woq_linear_impl.");
+    ZENTORCH_CHECK(status == status_t::success, zentorch_op_name,
+                   ": matmul_direct failed with status ",
+                   static_cast<int>(status), " (M=", M, ", K=", K, ", N=", N,
+                   "); the ZenDNN log has the reason");
 
     ZENTORCH_LOG(INFO) << "zendnnl_direct_kernel completed successfully";
     return;
   }
+
+  // The Tensor-API path below always describes the weight as plain, so a
+  // prepacked (blocked) weight is read correctly only by matmul_direct.
+  ZENTORCH_CHECK(!is_weight_prepacked, zentorch_op_name,
+                 ": a prepacked weight needs USE_ZENDNN_MATMUL_DIRECT=1");
 
   using tensor_opt_ref = std::optional<std::reference_wrapper<tensor_t>>;
   tensor_t woq_input, woq_weight, woq_result, woq_weight_scales,
@@ -259,7 +280,7 @@ void zentorch_woq_linear_unary_out(
     const torch::stable::Tensor &input, const torch::stable::Tensor &weight,
     const torch::stable::Tensor &weight_scales,
     const std::optional<torch::stable::Tensor> &weight_zero_points,
-    const std::optional<torch::stable::Tensor> &bias,
+    const std::optional<torch::stable::Tensor> &bias, bool is_weight_prepacked,
     std::string zentorch_op_name, torch::stable::Tensor &out) {
 
   ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
@@ -283,7 +304,7 @@ void zentorch_woq_linear_unary_out(
 
   zentorch_woq_linear_impl(input_2d_view, weight, bias, out_2d, weight_scales,
                            weight_zero_points, post_op_ids, post_op_buffers,
-                           zentorch_op_name);
+                           is_weight_prepacked, zentorch_op_name);
 }
 
 template <UNARY_POST_OP fuse>
@@ -291,7 +312,7 @@ torch::stable::Tensor zentorch_woq_linear_unary(
     const torch::stable::Tensor &input, const torch::stable::Tensor &weight,
     const torch::stable::Tensor &weight_scales,
     const std::optional<torch::stable::Tensor> &weight_zero_points,
-    const std::optional<torch::stable::Tensor> &bias,
+    const std::optional<torch::stable::Tensor> &bias, bool is_weight_prepacked,
     std::string zentorch_op_name) {
 
   ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
@@ -303,9 +324,9 @@ torch::stable::Tensor zentorch_woq_linear_unary(
   torch::stable::Tensor result =
       torch::stable::new_empty(input, get_matmul_output_sizes(input, n));
 
-  zentorch_woq_linear_unary_out<fuse>(input, weight, weight_scales,
-                                      weight_zero_points, bias,
-                                      zentorch_op_name, result);
+  zentorch_woq_linear_unary_out<fuse>(
+      input, weight, weight_scales, weight_zero_points, bias,
+      is_weight_prepacked, zentorch_op_name, result);
 
   return result;
 }
@@ -318,7 +339,7 @@ void zentorch_woq_linear_unary_binary_out(
     const torch::stable::Tensor &weight_scales,
     const std::optional<torch::stable::Tensor> &weight_zero_points,
     const torch::stable::Tensor &binary_input,
-    const std::optional<torch::stable::Tensor> &bias,
+    const std::optional<torch::stable::Tensor> &bias, bool is_weight_prepacked,
     std::string zentorch_op_name, torch::stable::Tensor &out) {
   ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
                      << "Executing function: " << __FUNCTION__;
@@ -342,7 +363,7 @@ void zentorch_woq_linear_unary_binary_out(
 
   zentorch_woq_linear_impl(input_2d_view, weight, bias, out_2d, weight_scales,
                            weight_zero_points, post_op_ids, post_op_buffers,
-                           zentorch_op_name);
+                           is_weight_prepacked, zentorch_op_name);
 }
 
 template <UNARY_POST_OP fuse1, BINARY_POST_OP fuse2>
@@ -351,7 +372,7 @@ inline torch::stable::Tensor zentorch_woq_linear_unary_binary(
     const torch::stable::Tensor &weight_scales,
     const std::optional<torch::stable::Tensor> &weight_zero_points,
     const torch::stable::Tensor &binary_input,
-    const std::optional<torch::stable::Tensor> &bias,
+    const std::optional<torch::stable::Tensor> &bias, bool is_weight_prepacked,
     std::string zentorch_op_name) {
   ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
                      << "Executing function: " << __FUNCTION__;
@@ -364,7 +385,7 @@ inline torch::stable::Tensor zentorch_woq_linear_unary_binary(
 
   zentorch_woq_linear_unary_binary_out<fuse1, fuse2>(
       input, weight, weight_scales, weight_zero_points, binary_input, bias,
-      zentorch_op_name, result);
+      is_weight_prepacked, zentorch_op_name, result);
   return result;
 }
 
@@ -377,7 +398,7 @@ void zentorch_woq_linear_binary_binary_out(
     const std::optional<torch::stable::Tensor> &weight_zero_points,
     const torch::stable::Tensor &binary1_input,
     const torch::stable::Tensor &binary2_input,
-    const std::optional<torch::stable::Tensor> &bias,
+    const std::optional<torch::stable::Tensor> &bias, bool is_weight_prepacked,
     std::string zentorch_op_name, torch::stable::Tensor &out) {
   ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
                      << "Executing function: " << __FUNCTION__;
@@ -403,7 +424,7 @@ void zentorch_woq_linear_binary_binary_out(
 
   zentorch_woq_linear_impl(input_2d_view, weight, bias, out_2d, weight_scales,
                            weight_zero_points, post_op_ids, post_op_buffers,
-                           zentorch_op_name);
+                           is_weight_prepacked, zentorch_op_name);
 }
 
 template <BINARY_POST_OP fuse1, BINARY_POST_OP fuse2>
@@ -413,7 +434,7 @@ inline torch::stable::Tensor zentorch_woq_linear_binary_binary(
     const std::optional<torch::stable::Tensor> &weight_zero_points,
     const torch::stable::Tensor &binary1_input,
     const torch::stable::Tensor &binary2_input,
-    const std::optional<torch::stable::Tensor> &bias,
+    const std::optional<torch::stable::Tensor> &bias, bool is_weight_prepacked,
     std::string zentorch_op_name) {
   ZENTORCH_LOG(INFO) << "[" << __FILE__ << ": " << __LINE__ << "] "
                      << "Executing function: " << __FUNCTION__;
@@ -426,7 +447,7 @@ inline torch::stable::Tensor zentorch_woq_linear_binary_binary(
 
   zentorch_woq_linear_binary_binary_out<fuse1, fuse2>(
       input, weight, weight_scales, weight_zero_points, binary1_input,
-      binary2_input, bias, zentorch_op_name, result);
+      binary2_input, bias, is_weight_prepacked, zentorch_op_name, result);
   return result;
 }
 
@@ -489,84 +510,92 @@ zentorch_woq_repack_weight(const torch::stable::Tensor &unpacked_weight) {
 }
 
 STABLE_TORCH_LIBRARY_FRAGMENT(zentorch, m) {
-  m.def("zentorch_woq_linear(Tensor input, Tensor weight, "
-        "Tensor weight_scales, Tensor? weight_zero_points, "
-        "Tensor? bias=None, "
-        "*, str zentorch_op_name='zentorch::zentorch_woq_linear') -> Tensor");
-  m.def("zentorch_woq_linear_relu(Tensor input, Tensor weight,"
-        "Tensor weight_scales, Tensor? weight_zero_points, Tensor? bias=None, "
-        "*, str zentorch_op_name="
-        "'zentorch::zentorch_woq_linear_relu') -> Tensor");
+  m.def("zentorch_woq_linear(Tensor input, Tensor weight, Tensor "
+        "weight_scales, Tensor? weight_zero_points, Tensor? bias=None, *, bool "
+        "is_weight_prepacked=False, str "
+        "zentorch_op_name='zentorch::zentorch_woq_linear') -> Tensor");
+  m.def("zentorch_woq_linear_relu(Tensor input, Tensor weight,Tensor "
+        "weight_scales, Tensor? weight_zero_points, Tensor? bias=None, *, bool "
+        "is_weight_prepacked=False, str "
+        "zentorch_op_name='zentorch::zentorch_woq_linear_relu') -> Tensor");
 
-  m.def("zentorch_woq_linear_sigmoid(Tensor input, Tensor weight,"
-        "Tensor weight_scales, Tensor? weight_zero_points, "
-        "Tensor? bias=None, *, str "
+  m.def("zentorch_woq_linear_sigmoid(Tensor input, Tensor weight,Tensor "
+        "weight_scales, Tensor? weight_zero_points, Tensor? bias=None, *, bool "
+        "is_weight_prepacked=False, str "
         "zentorch_op_name='zentorch::zentorch_woq_linear_sigmoid') -> Tensor");
 
-  m.def("zentorch_woq_linear_gelu_tanh(Tensor input, Tensor weight,"
-        "Tensor weight_scales, Tensor? weight_zero_points, Tensor? bias=None, "
-        "*, str zentorch_op_name="
-        "'zentorch::zentorch_woq_linear_gelu_tanh') -> Tensor");
+  m.def(
+      "zentorch_woq_linear_gelu_tanh(Tensor input, Tensor weight,Tensor "
+      "weight_scales, Tensor? weight_zero_points, Tensor? bias=None, *, bool "
+      "is_weight_prepacked=False, str "
+      "zentorch_op_name='zentorch::zentorch_woq_linear_gelu_tanh') -> Tensor");
 
-  m.def("zentorch_woq_linear_gelu_erf(Tensor input, Tensor weight,"
-        "Tensor weight_scales, Tensor? weight_zero_points, Tensor? bias=None, "
-        "*, str zentorch_op_name="
-        "'zentorch::zentorch_woq_linear_gelu_erf') -> Tensor");
+  m.def("zentorch_woq_linear_gelu_erf(Tensor input, Tensor weight,Tensor "
+        "weight_scales, Tensor? weight_zero_points, Tensor? bias=None, *, bool "
+        "is_weight_prepacked=False, str "
+        "zentorch_op_name='zentorch::zentorch_woq_linear_gelu_erf') -> Tensor");
 
-  m.def("zentorch_woq_linear_add(Tensor input, Tensor weight, "
-        "Tensor weight_scales, Tensor? weight_zero_points, "
-        "Tensor add_input, Tensor? bias=None, *, str zentorch_op_name="
-        "'zentorch::zentorch_woq_linear_add') -> Tensor",
+  m.def("zentorch_woq_linear_add(Tensor input, Tensor weight, Tensor "
+        "weight_scales, Tensor? weight_zero_points, Tensor add_input, Tensor? "
+        "bias=None, *, bool is_weight_prepacked=False, str "
+        "zentorch_op_name='zentorch::zentorch_woq_linear_add') -> Tensor",
         {at::Tag::needs_fixed_stride_order});
-  m.def("zentorch_woq_linear_mul_add(Tensor input, Tensor weight,"
-        "Tensor weight_scales, Tensor? weight_zero_points, "
-        "Tensor mul_input, Tensor add_input, Tensor? bias=None, *, str "
+  m.def("zentorch_woq_linear_mul_add(Tensor input, Tensor weight,Tensor "
+        "weight_scales, Tensor? weight_zero_points, Tensor mul_input, Tensor "
+        "add_input, Tensor? bias=None, *, bool is_weight_prepacked=False, str "
         "zentorch_op_name= 'zentorch::zentorch_woq_linear_mul_add') -> Tensor",
         {at::Tag::needs_fixed_stride_order});
-  m.def("zentorch_woq_linear_add_add(Tensor input, Tensor weight,"
-        "Tensor weight_scales, Tensor? weight_zero_points, "
-        "Tensor add_input, Tensor add_input_2, Tensor? bias=None, *, str "
-        "zentorch_op_name='zentorch::zentorch_woq_linear_add_add') -> Tensor",
-        {at::Tag::needs_fixed_stride_order});
+  m.def(
+      "zentorch_woq_linear_add_add(Tensor input, Tensor weight,Tensor "
+      "weight_scales, Tensor? weight_zero_points, Tensor add_input, Tensor "
+      "add_input_2, Tensor? bias=None, *, bool is_weight_prepacked=False, str "
+      "zentorch_op_name='zentorch::zentorch_woq_linear_add_add') -> Tensor",
+      {at::Tag::needs_fixed_stride_order});
 
   // `.out` variants:
-  m.def("zentorch_woq_linear.out(Tensor input, Tensor weight, "
-        "Tensor weight_scales, Tensor? weight_zero_points, Tensor? bias=None, "
-        "str zentorch_op_name='zentorch::zentorch_woq_linear_out', "
-        "*, Tensor(a!) out) -> ()");
-  m.def("zentorch_woq_linear_relu.out(Tensor input, Tensor weight, "
-        "Tensor weight_scales, Tensor? weight_zero_points, Tensor? bias=None, "
-        "str zentorch_op_name='zentorch::zentorch_woq_linear_relu_out', "
-        "*, Tensor(a!) out) -> ()");
-  m.def("zentorch_woq_linear_sigmoid.out(Tensor input, Tensor weight, "
-        "Tensor weight_scales, Tensor? weight_zero_points, Tensor? bias=None, "
-        "str zentorch_op_name='zentorch::zentorch_woq_linear_sigmoid_out', "
-        "*, Tensor(a!) out) -> ()");
-  m.def("zentorch_woq_linear_gelu_tanh.out(Tensor input, Tensor weight, "
-        "Tensor weight_scales, Tensor? weight_zero_points, Tensor? bias=None, "
-        "str zentorch_op_name='zentorch::zentorch_woq_linear_gelu_tanh_out', "
-        "*, Tensor(a!) out) -> ()");
-  m.def("zentorch_woq_linear_gelu_erf.out(Tensor input, Tensor weight, "
-        "Tensor weight_scales, Tensor? weight_zero_points, Tensor? bias=None, "
-        "str zentorch_op_name='zentorch::zentorch_woq_linear_gelu_erf_out', "
-        "*, Tensor(a!) out) -> ()");
+  m.def("zentorch_woq_linear.out(Tensor input, Tensor weight, Tensor "
+        "weight_scales, Tensor? weight_zero_points, Tensor? bias=None, bool "
+        "is_weight_prepacked=False, str "
+        "zentorch_op_name='zentorch::zentorch_woq_linear_out', *, Tensor(a!) "
+        "out) -> ()");
+  m.def("zentorch_woq_linear_relu.out(Tensor input, Tensor weight, Tensor "
+        "weight_scales, Tensor? weight_zero_points, Tensor? bias=None, bool "
+        "is_weight_prepacked=False, str "
+        "zentorch_op_name='zentorch::zentorch_woq_linear_relu_out', *, "
+        "Tensor(a!) out) -> ()");
+  m.def("zentorch_woq_linear_sigmoid.out(Tensor input, Tensor weight, Tensor "
+        "weight_scales, Tensor? weight_zero_points, Tensor? bias=None, bool "
+        "is_weight_prepacked=False, str "
+        "zentorch_op_name='zentorch::zentorch_woq_linear_sigmoid_out', *, "
+        "Tensor(a!) out) -> ()");
+  m.def("zentorch_woq_linear_gelu_tanh.out(Tensor input, Tensor weight, Tensor "
+        "weight_scales, Tensor? weight_zero_points, Tensor? bias=None, bool "
+        "is_weight_prepacked=False, str "
+        "zentorch_op_name='zentorch::zentorch_woq_linear_gelu_tanh_out', *, "
+        "Tensor(a!) out) -> ()");
+  m.def("zentorch_woq_linear_gelu_erf.out(Tensor input, Tensor weight, Tensor "
+        "weight_scales, Tensor? weight_zero_points, Tensor? bias=None, bool "
+        "is_weight_prepacked=False, str "
+        "zentorch_op_name='zentorch::zentorch_woq_linear_gelu_erf_out', *, "
+        "Tensor(a!) out) -> ()");
 
-  m.def("zentorch_woq_linear_add.out(Tensor input, Tensor weight, "
-        "Tensor weight_scales, Tensor? weight_zero_points, "
-        "Tensor add_input, Tensor? bias=None, str zentorch_op_name="
-        "'zentorch::zentorch_woq_linear_add_out', *, Tensor(a!) out) -> ()",
+  m.def("zentorch_woq_linear_add.out(Tensor input, Tensor weight, Tensor "
+        "weight_scales, Tensor? weight_zero_points, Tensor add_input, Tensor? "
+        "bias=None, bool is_weight_prepacked=False, str "
+        "zentorch_op_name='zentorch::zentorch_woq_linear_add_out', *, "
+        "Tensor(a!) out) -> ()",
         {at::Tag::needs_fixed_stride_order});
-  m.def("zentorch_woq_linear_mul_add.out(Tensor input, Tensor weight,"
-        "Tensor weight_scales, Tensor? weight_zero_points, "
-        "Tensor mul_input, Tensor add_input, Tensor? bias=None, str "
-        "zentorch_op_name='zentorch::zentorch_woq_linear_mul_add_out', "
-        "*, Tensor(a!) out) -> ()",
+  m.def("zentorch_woq_linear_mul_add.out(Tensor input, Tensor weight,Tensor "
+        "weight_scales, Tensor? weight_zero_points, Tensor mul_input, Tensor "
+        "add_input, Tensor? bias=None, bool is_weight_prepacked=False, str "
+        "zentorch_op_name='zentorch::zentorch_woq_linear_mul_add_out', *, "
+        "Tensor(a!) out) -> ()",
         {at::Tag::needs_fixed_stride_order});
-  m.def("zentorch_woq_linear_add_add.out(Tensor input, Tensor weight,"
-        "Tensor weight_scales, Tensor? weight_zero_points, "
-        "Tensor add_input, Tensor add_input_2, Tensor? bias=None, str "
-        "zentorch_op_name='zentorch::zentorch_woq_linear_add_add_out', "
-        "*, Tensor(a!) out) -> ()",
+  m.def("zentorch_woq_linear_add_add.out(Tensor input, Tensor weight,Tensor "
+        "weight_scales, Tensor? weight_zero_points, Tensor add_input, Tensor "
+        "add_input_2, Tensor? bias=None, bool is_weight_prepacked=False, str "
+        "zentorch_op_name='zentorch::zentorch_woq_linear_add_add_out', *, "
+        "Tensor(a!) out) -> ()",
         {at::Tag::needs_fixed_stride_order});
 
   m.def("zentorch_woq_repack_weight(Tensor unpacked_weight) -> Tensor");

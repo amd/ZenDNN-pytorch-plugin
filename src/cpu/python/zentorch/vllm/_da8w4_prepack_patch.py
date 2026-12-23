@@ -3,7 +3,8 @@
 # All rights reserved.
 # ******************************************************************************
 
-"""DA8W4 weight layout and load-time prepack for ``ZentorchWNA16LinearKernel``.
+"""DA8W4 weight layout, and DA8W4 and W4A16 load-time prepack, for
+``ZentorchWNA16LinearKernel``.
 
 Layout: vLLM views the ``zentorch_woq_repack_weight`` result as int8
 ``[N, K/2]``; this patch keeps it as the int32 ``[N, K/8]`` that
@@ -12,11 +13,18 @@ vLLM stores the repack result as is.
 
 Prepack: same gate as the DA8W8 prepack, ``VLLM_ZENTORCH_WEIGHT_PREPACK``
 (default on), and skipped for a layer vLLM already prepacked
-(``_zentorch_da8w4_prepacked``, vllm-project/vllm#57873). It wraps
+(``_zentorch_weight_prepacked``, vllm-project/vllm#57873). It wraps
 ``process_weights_after_loading``, not
 ``_maybe_process_da8w4_weights``: the fused MLP patch calls the second one
 itself and then joins the gate and up weights as plain packed s4, so only the
 layers left to vLLM's sweep are prepacked.
+
+W4A16 (symmetric layers only, no zero points) is prepacked with the same op
+(``activation_dtype=torch.bfloat16``) behind the same gate and read by
+``zentorch_woq_linear(..., is_weight_prepacked=True)``.
+
+Temporary: drop the prepack part once the oldest vLLM zentorch supports
+prepacks DA8W4 and W4A16 itself (planned for vllm-project/vllm#57873).
 """
 
 from __future__ import annotations
@@ -82,6 +90,46 @@ def _do_patch_da8w4_prepack() -> bool:
 
     _orig_process = _Kernel.process_weights_after_loading
 
+    def _rebind_loaded_param(self, layer, packed, prepacked):
+        # vLLM 0.34 backs the kernel tensor by the loaded param; rebind the
+        # param too, as the DA8W8 patch does, or it keeps the plain bytes alive.
+        w_q = getattr(layer, self.w_q_name, None)
+        if isinstance(w_q, torch.nn.Parameter) and w_q.data_ptr() == packed.data_ptr():
+            w_q.data = prepacked
+            return w_q.data
+        return prepacked
+
+    def _prepack_w4a16(self, layer):
+        packed = getattr(layer, "_zentorch_woq_packed", None)
+        if packed is None or packed.dtype != torch.int32:
+            return
+        if getattr(layer, "_zentorch_woq_zero_point", None) is not None:
+            return  # The prepack is symmetric only.
+        # vLLM's W4A16 path takes any activation dtype; the prepack is bf16 only.
+        if getattr(self.config, "act_type", None) != torch.bfloat16:
+            return
+        # vLLM stores the transposed [K/8, N] view of the repacked [N, K/8].
+        # is_contiguous() ignores size-1 dims, so it can't tell the two apart
+        # for N == 1.
+        base = packed.t()
+        if not base.is_contiguous():
+            return
+        # The scale is [G, N], so one group is K / G. vLLM accepts any divisor
+        # of K; the prepack op needs K or a multiple of 4 (W4A8's rule, the
+        # stricter of the W4A8 and W4A16 ones), so other layers stay plain.
+        k = base.size(1) * 8
+        group_size = k // layer._zentorch_woq_scale.size(0)
+        if group_size != k and group_size % 4 != 0:
+            return
+        prepacked = torch.ops.zentorch.zentorch_weight_prepack_for_s4_linear(
+            base, group_size, activation_dtype=torch.bfloat16
+        )
+        prepacked = prepacked.t()
+        layer._zentorch_woq_packed = _rebind_loaded_param(self, layer, packed, prepacked)
+        layer._zentorch_weight_prepacked = True
+        counters["zentorch"]["zentorch_weight_prepack_for_s4_linear_w4a16"] += 1
+        logger.info_once("[zen_cpu] Prepacked W4A16 weight for zentorch_woq_linear")
+
     def _patched_process(self, layer):
         # Reload would copy the checkpoint weight over a blocked buffer.
         if getattr(layer, "_zentorch_weight_prepacked", False) and layer_is_reloading(
@@ -89,15 +137,15 @@ def _do_patch_da8w4_prepack() -> bool:
         ):
             raise RuntimeError(
                 "Layerwise reload is not supported for a zentorch-prepacked "
-                "DA8W4 weight."
+                "DA8W4 or W4A16 weight."
             )
         # The original returns early for a layer it already processed.
         _orig_process(self, layer)
-        if not getattr(layer, "_zentorch_da8w4", False):
+        if getattr(layer, "_zentorch_weight_prepacked", False):
             return
-        if getattr(layer, "_zentorch_weight_prepacked", False) or getattr(
-            layer, "_zentorch_da8w4_prepacked", False
-        ):
+        if not getattr(layer, "_zentorch_da8w4", False):
+            if getattr(layer, "_zentorch_processed_weights", False) and prepack_enabled():
+                _prepack_w4a16(self, layer)
             return
         if not prepack_enabled():
             return
@@ -115,13 +163,9 @@ def _do_patch_da8w4_prepack() -> bool:
         prepacked = torch.ops.zentorch.zentorch_weight_prepack_for_s4_linear(
             packed, group_size
         )
-        # vLLM 0.34 backs the kernel tensor by the loaded param; rebind the
-        # param too, as the DA8W8 patch does, or it keeps the plain bytes alive.
-        w_q = getattr(layer, self.w_q_name, None)
-        if isinstance(w_q, torch.nn.Parameter) and w_q.data_ptr() == packed.data_ptr():
-            w_q.data = prepacked
-            prepacked = w_q.data
-        layer._zentorch_da8w4_packed = prepacked
+        layer._zentorch_da8w4_packed = _rebind_loaded_param(
+            self, layer, packed, prepacked
+        )
         layer._zentorch_weight_prepacked = True
         counters["zentorch"]["zentorch_weight_prepack_for_s4_linear"] += 1
         logger.info_once(
@@ -133,11 +177,18 @@ def _do_patch_da8w4_prepack() -> bool:
     _orig_apply = _Kernel.apply_weights
 
     def _patched_apply(self, layer, x, bias=None):
-        if not (
-            getattr(layer, "_zentorch_da8w4", False)
-            and getattr(layer, "_zentorch_weight_prepacked", False)
-        ):
+        if not getattr(layer, "_zentorch_weight_prepacked", False):
             return _orig_apply(self, layer, x, bias)
+        if not getattr(layer, "_zentorch_da8w4", False):
+            # W4A16: the stock zentorch_woq_linear call, plus is_weight_prepacked.
+            return torch.ops.zentorch.zentorch_woq_linear.default(
+                x.contiguous(),
+                layer._zentorch_woq_packed,
+                layer._zentorch_woq_scale,
+                None,
+                bias,
+                is_weight_prepacked=True,
+            )
 
         # Same call as the stock kernel, plus is_weight_prepacked.
         x = x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16)
@@ -156,7 +207,7 @@ def _do_patch_da8w4_prepack() -> bool:
     _Kernel._zentorch_da8w4_prepack_patched = True
     logger.info(
         "[zentorch] Patched ZentorchWNA16LinearKernel with the DA8W4 int32 "
-        "layout and load-time weight prepack"
+        "layout and the DA8W4 and W4A16 load-time weight prepack"
     )
     return True
 

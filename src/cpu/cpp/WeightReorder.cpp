@@ -4,6 +4,7 @@
  ******************************************************************************/
 
 #include "Memory.hpp"
+#include "WOQ_Linear.hpp"
 #include "zendnnl.hpp"
 
 #include <torch/csrc/inductor/aoti_torch/c/shim.h>
@@ -187,7 +188,8 @@ torch::stable::Tensor zentorch_weight_prepack_for_dynamic_qlinear(
       weight, get_zendnnl_dtype(src_dtype), sym_group_size);
 }
 
-// s4 prepack for DA8W4 (dynamic s8 activation x s4 weight).
+// s4 prepack for an int8 (DA8W4, zentorch_dynamic_qlinear) or bfloat16
+// (W4A16, zentorch_woq_linear) activation; activation_dtype defaults to int8.
 // ``weight`` is the s4 weight exactly as zentorch_woq_repack_weight returns
 // it: contiguous int32 [N, K/8], eight s4 values per int32. ``group_size`` is
 // K / G for the per-group weight scale [G, N]; 0 or K means one group over K
@@ -197,6 +199,7 @@ torch::stable::Tensor zentorch_weight_prepack_for_dynamic_qlinear(
 // The prepack algorithm is left at ZenDNN's default (aocl_dlp_blocked).
 torch::stable::Tensor zentorch_weight_prepack_for_s4_linear(
     const torch::stable::Tensor &weight, int64_t group_size,
+    const std::optional<c10::ScalarType> &activation_dtype,
     const std::string & /*zentorch_op_name*/) {
   ZENTORCH_CHECK(weight.dim() == 2,
                  "Packed s4 weight must be 2D for prepacking, got ",
@@ -207,22 +210,31 @@ torch::stable::Tensor zentorch_weight_prepack_for_s4_linear(
                  weight.scalar_type(), ".");
   ZENTORCH_CHECK(weight.stride(1) == 1 && weight.stride(0) == weight.size(1),
                  "s4 weight prepacking expects a contiguous [N, K/8] weight.");
-
-  constexpr int64_t kS4PerInt32 = 8;
-  const int64_t K = weight.size(1) * kS4PerInt32;
+  const c10::ScalarType act = activation_dtype.value_or(c10::ScalarType::Char);
+  ZENTORCH_CHECK(act == c10::ScalarType::Char ||
+                     act == c10::ScalarType::BFloat16,
+                 "s4 weight prepacking supports an int8 (DA8W4) or bfloat16 "
+                 "(W4A16) activation_dtype, got ",
+                 act, ".");
+  const int64_t K = weight.size(1) * kInt4PackedPerInt32;
   if (group_size == 0) {
     group_size = K;
   }
-  // Mirrors ZenDNN's valid_symmetric_group(): a group of K, or a multiple of 4
-  // (the s8 dot product consumes K four values at a time, and a group may not
-  // split those four). The scale has K / group_size groups, so it divides K.
+  // One rule for both activation types: a group of K, or a multiple of 4. It is
+  // ZenDNN's valid_symmetric_group() for an int8 (W4A8) source, where the s8
+  // dot product consumes K four values at a time and a group may not split
+  // them. It is accepted for bf16 (W4A16) too as the stricter of the two:
+  // ZenDNN's bf16 prepack takes any group size and its GEMM needs K or an even
+  // group. The scale has K / group_size groups, so it divides K.
   ZENTORCH_CHECK(group_size > 0 && group_size <= K && K % group_size == 0 &&
                      (group_size == K || group_size % 4 == 0),
                  "invalid s4 group_size=", group_size, " for K=", K,
                  "; expected a divisor of K that is K or a multiple of 4.");
 
   return prepack_weight_for_blocked_matmul_stable(
-      weight, data_type_t::s8, group_size, data_type_t::s4, kS4PerInt32);
+      weight,
+      act == c10::ScalarType::BFloat16 ? data_type_t::bf16 : data_type_t::s8,
+      group_size, data_type_t::s4, kInt4PackedPerInt32);
 }
 
 // Re-allocates an [E, N, K] int8 expert weight with slack after every expert.
@@ -272,7 +284,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(zentorch, m) {
         "qlinear') "
         "-> Tensor");
   m.def("zentorch_weight_prepack_for_s4_linear(Tensor weight, "
-        "int group_size, "
+        "int group_size, ScalarType? activation_dtype=None, "
         "str zentorch_op_name='zentorch::zentorch_weight_prepack_for_s4_"
         "linear') "
         "-> Tensor");

@@ -48,6 +48,7 @@ def create_woq_linear_compute_fn(has_bias: bool, users: int = 1) -> CallFunction
             Arg(),
             Arg(),
             Arg(),
+            is_weight_prepacked=KeywordArg("is_weight_prepacked"),
             zentorch_op_name=KeywordArg("zentorch_op_name"),
             _users=users,
         )
@@ -57,6 +58,7 @@ def create_woq_linear_compute_fn(has_bias: bool, users: int = 1) -> CallFunction
         Arg(),
         Arg(),
         Arg(),
+        is_weight_prepacked=KeywordArg("is_weight_prepacked"),
         zentorch_op_name=KeywordArg("zentorch_op_name"),
         _users=users,
     )
@@ -165,6 +167,7 @@ def register_woq_patterns(
             bias: Any,
             *,
             approximate: Any = None,
+            is_weight_prepacked: bool = False,
             zentorch_op_name: Any = None,
         ) -> None:
             def repl(
@@ -175,7 +178,14 @@ def register_woq_patterns(
                 bias: Any,
             ) -> torch.Tensor:
                 counters["zentorch"][counter_key] += 1
-                return zentorch_op(input, weight, weight_scale, weight_zero_point, bias)
+                return zentorch_op(
+                    input,
+                    weight,
+                    weight_scale,
+                    weight_zero_point,
+                    bias,
+                    is_weight_prepacked=is_weight_prepacked,
+                )
 
             match.replace_by_example(
                 repl, [input, weight, weight_scale, weight_zero_point, bias]
@@ -194,6 +204,7 @@ def register_woq_patterns(
             weight_zero_point: Any,
             *,
             approximate: Any = None,
+            is_weight_prepacked: bool = False,
             zentorch_op_name: Any = None,
         ) -> None:
             def repl(
@@ -203,7 +214,13 @@ def register_woq_patterns(
                 weight_zero_point: Any,
             ) -> torch.Tensor:
                 counters["zentorch"][counter_key] += 1
-                return zentorch_op(input, weight, weight_scale, weight_zero_point)
+                return zentorch_op(
+                    input,
+                    weight,
+                    weight_scale,
+                    weight_zero_point,
+                    is_weight_prepacked=is_weight_prepacked,
+                )
 
             match.replace_by_example(
                 repl, [input, weight, weight_scale, weight_zero_point]

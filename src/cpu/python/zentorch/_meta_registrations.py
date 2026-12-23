@@ -778,7 +778,7 @@ def meta_zentorch_weight_prepack_for_dynamic_qlinear(
 
 @register_meta("zentorch_weight_prepack_for_s4_linear")
 def meta_zentorch_weight_prepack_for_s4_linear(
-    weight, group_size, zentorch_op_name=None
+    weight, group_size, activation_dtype=None, zentorch_op_name=None
 ):
     return weight.new_empty(weight.size())
 
@@ -935,6 +935,7 @@ def meta_zentorch_woq_linear(
     weight_scales,
     weight_zero_points=None,
     bias=None,
+    is_weight_prepacked=False,
     zentorch_op_name="zentorch::zentorch_woq_linear",
 ):
     out_dim = list(input.size())
@@ -950,6 +951,7 @@ def meta_zentorch_woq_linear_relu(
     weight_scales,
     weight_zero_points=None,
     bias=None,
+    is_weight_prepacked=False,
     zentorch_op_name="zentorch::zentorch_woq_linear_relu",
 ):
     return meta_zentorch_woq_linear(
@@ -958,6 +960,7 @@ def meta_zentorch_woq_linear_relu(
         weight_scales,
         weight_zero_points,
         bias,
+        is_weight_prepacked,
         zentorch_op_name,
     )
 
@@ -969,6 +972,7 @@ def meta_zentorch_woq_linear_sigmoid(
     weight_scales,
     weight_zero_points=None,
     bias=None,
+    is_weight_prepacked=False,
     zentorch_op_name="zentorch::zentorch_woq_linear_sigmoid",
 ):
     return meta_zentorch_woq_linear(
@@ -977,6 +981,7 @@ def meta_zentorch_woq_linear_sigmoid(
         weight_scales,
         weight_zero_points,
         bias,
+        is_weight_prepacked,
         zentorch_op_name,
     )
 
@@ -988,6 +993,7 @@ def meta_zentorch_woq_linear_gelu_tanh(
     weight_scales,
     weight_zero_points,
     bias=None,
+    is_weight_prepacked=False,
     zentorch_op_name="zentorch::zentorch_woq_linear_gelu_tanh",
 ):
     return meta_zentorch_woq_linear(
@@ -996,6 +1002,7 @@ def meta_zentorch_woq_linear_gelu_tanh(
         weight_scales,
         weight_zero_points,
         bias,
+        is_weight_prepacked,
         zentorch_op_name,
     )
 
@@ -1007,6 +1014,7 @@ def meta_zentorch_woq_linear_gelu_erf(
     weight_scales,
     weight_zero_points,
     bias=None,
+    is_weight_prepacked=False,
     zentorch_op_name="zentorch::zentorch_woq_linear_gelu_erf",
 ):
     return meta_zentorch_woq_linear(
@@ -1015,6 +1023,7 @@ def meta_zentorch_woq_linear_gelu_erf(
         weight_scales,
         weight_zero_points,
         bias,
+        is_weight_prepacked,
         zentorch_op_name,
     )
 
@@ -1027,6 +1036,7 @@ def meta_zentorch_woq_linear_add(
     weight_zero_points,
     add_input,
     bias=None,
+    is_weight_prepacked=False,
     zentorch_op_name="zentorch::zentorch_woq_linear_add",
 ):
     return meta_zentorch_woq_linear(
@@ -1035,6 +1045,7 @@ def meta_zentorch_woq_linear_add(
         weight_scales,
         weight_zero_points,
         bias,
+        is_weight_prepacked,
         zentorch_op_name,
     )
 
@@ -1048,6 +1059,7 @@ def meta_zentorch_woq_linear_mul_add(
     mul_input,
     add_input,
     bias=None,
+    is_weight_prepacked=False,
     zentorch_op_name="zentorch::zentorch_woq_linear_mul_add",
 ):
     return meta_zentorch_woq_linear(
@@ -1056,6 +1068,7 @@ def meta_zentorch_woq_linear_mul_add(
         weight_scales,
         weight_zero_points,
         bias,
+        is_weight_prepacked,
         zentorch_op_name,
     )
 
@@ -1069,6 +1082,7 @@ def meta_zentorch_woq_linear_add_add(
     add_input,
     add_input_2,
     bias=None,
+    is_weight_prepacked=False,
     zentorch_op_name="zentorch::zentorch_woq_linear_add_add",
 ):
     return meta_zentorch_woq_linear(
@@ -1077,6 +1091,7 @@ def meta_zentorch_woq_linear_add_add(
         weight_scales,
         weight_zero_points,
         bias,
+        is_weight_prepacked,
         zentorch_op_name,
     )
 
@@ -1090,6 +1105,7 @@ def meta_zentorch_woq_linear_out(
     weight_scales,
     weight_zero_points=None,
     bias=None,
+    is_weight_prepacked=False,
     zentorch_op_name="zentorch::zentorch_woq_linear_out",
     out=None,
 ):
@@ -1103,6 +1119,7 @@ def meta_zentorch_woq_linear_relu_out(
     weight_scales,
     weight_zero_points=None,
     bias=None,
+    is_weight_prepacked=False,
     zentorch_op_name="zentorch::zentorch_woq_linear_relu_out",
     out=None,
 ):
@@ -1116,6 +1133,7 @@ def meta_zentorch_woq_linear_sigmoid_out(
     weight_scales,
     weight_zero_points=None,
     bias=None,
+    is_weight_prepacked=False,
     zentorch_op_name="zentorch::zentorch_woq_linear_sigmoid_out",
     out=None,
 ):
@@ -1129,6 +1147,7 @@ def meta_zentorch_woq_linear_gelu_tanh_out(
     weight_scales,
     weight_zero_points=None,
     bias=None,
+    is_weight_prepacked=False,
     zentorch_op_name="zentorch::zentorch_woq_linear_gelu_tanh_out",
     out=None,
 ):
@@ -1142,6 +1161,7 @@ def meta_zentorch_woq_linear_gelu_erf_out(
     weight_scales,
     weight_zero_points=None,
     bias=None,
+    is_weight_prepacked=False,
     zentorch_op_name="zentorch::zentorch_woq_linear_gelu_erf_out",
     out=None,
 ):
@@ -1156,6 +1176,7 @@ def meta_zentorch_woq_linear_add_out(
     weight_zero_points,
     add_input,
     bias=None,
+    is_weight_prepacked=False,
     zentorch_op_name="zentorch::zentorch_woq_linear_add_out",
     out=None,
 ):
@@ -1171,6 +1192,7 @@ def meta_zentorch_woq_linear_mul_add_out(
     mul_input,
     add_input,
     bias=None,
+    is_weight_prepacked=False,
     zentorch_op_name="zentorch::zentorch_woq_linear_mul_add_out",
     out=None,
 ):
@@ -1186,6 +1208,7 @@ def meta_zentorch_woq_linear_add_add_out(
     add_input,
     add_input_2,
     bias=None,
+    is_weight_prepacked=False,
     zentorch_op_name="zentorch::zentorch_woq_linear_add_add_out",
     out=None,
 ):

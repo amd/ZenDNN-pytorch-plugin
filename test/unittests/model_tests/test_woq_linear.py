@@ -54,11 +54,18 @@ class WOQ_Linear_Direct_Model(nn.Module):
     ``dq_weight`` gives a pure-PyTorch reference via ``reference()``.
     """
 
-    def __init__(self, weight, bias=None, group_size=None, transposed=True):
+    def __init__(
+        self, weight, bias=None, group_size=None, transposed=True, prepacked=False
+    ):
         super().__init__()
         # The seeded self.data tensors, so a dumped failure replays the same weight.
         q_weight, scale, dq_weight = _quantize_weight(weight, group_size)
         packed = torch.ops.zentorch.zentorch_woq_repack_weight(q_weight)
+        if prepacked:
+            packed = torch.ops.zentorch.zentorch_weight_prepack_for_s4_linear(
+                packed, group_size or 0, activation_dtype=torch.bfloat16
+            )
+        self.prepacked = prepacked
         # The [N, K/8] repack output, or vLLM's transposed [K/8, N] view of it.
         # Not a contiguous copy of the view: the op reads that as [N, K/8].
         self.register_buffer(
@@ -71,7 +78,12 @@ class WOQ_Linear_Direct_Model(nn.Module):
 
     def forward(self, x):
         return torch.ops.zentorch.zentorch_woq_linear(
-            x, self.packed_weight, self.scale, None, self.bias
+            x,
+            self.packed_weight,
+            self.scale,
+            None,
+            self.bias,
+            is_weight_prepacked=self.prepacked,
         )
 
     def reference(self, x):
@@ -83,9 +95,11 @@ class WOQ_Linear_Gelu_Erf_Model(nn.Module):
     """Direct WOQ linear + GELU(erf) -- should fuse into
     zentorch_woq_linear_gelu_erf."""
 
-    def __init__(self, weight, bias=None, group_size=None):
+    def __init__(self, weight, bias=None, group_size=None, prepacked=False):
         super().__init__()
-        self.woq = WOQ_Linear_Direct_Model(weight, bias, group_size)
+        self.woq = WOQ_Linear_Direct_Model(
+            weight, bias, group_size, prepacked=prepacked
+        )
 
     def forward(self, x):
         return torch.nn.functional.gelu(self.woq(x), approximate="none")
@@ -99,9 +113,11 @@ class WOQ_Linear_Add_Add_Model(nn.Module):
     """Direct WOQ linear + add + add -- should fuse into
     zentorch_woq_linear_add_add."""
 
-    def __init__(self, weight, bias=None, group_size=None):
+    def __init__(self, weight, bias=None, group_size=None, prepacked=False):
         super().__init__()
-        self.woq = WOQ_Linear_Direct_Model(weight, bias, group_size)
+        self.woq = WOQ_Linear_Direct_Model(
+            weight, bias, group_size, prepacked=prepacked
+        )
 
     def forward(self, x, add_input, add_input_2):
         return self.woq(x) + add_input + add_input_2
@@ -115,9 +131,11 @@ class WOQ_Linear_Mul_Add_Model(nn.Module):
     """Direct WOQ linear + mul + add -- should fuse into
     zentorch_woq_linear_mul_add."""
 
-    def __init__(self, weight, bias=None, group_size=None):
+    def __init__(self, weight, bias=None, group_size=None, prepacked=False):
         super().__init__()
-        self.woq = WOQ_Linear_Direct_Model(weight, bias, group_size)
+        self.woq = WOQ_Linear_Direct_Model(
+            weight, bias, group_size, prepacked=prepacked
+        )
 
     def forward(self, x, mul_input, add_input):
         return self.woq(x) * mul_input + add_input
@@ -308,6 +326,45 @@ class Test_WOQ_Linear_Direct_Call(WOQTestCase):
             rtol=3e-2,
             atol=3e-2,
         )
+
+    # A prepacked weight (vLLM's W4A16 load-time prepack) through the fusion
+    # passes: the flag is forwarded to the fused op and its .out lowering.
+    @inductor_config.patch(force_disable_caches=True)
+    @WOQTestCase.hypothesis_params_woq_itr(
+        dtype_opt_list=woq_dtypes,
+        batch_opt_list=batch_opt,
+        in_features_opt_list=in_features_opt,
+        out_features_opt_list=out_features_opt,
+        bias_opt_list=[True],
+        freeze_list=freeze_opt,
+        cpp_wrapper_opt_list=cpp_wrapper_opt,
+        group_size_opt_list=[None, 16, 32],
+        time_out=60000,
+    )
+    @torch.inference_mode()
+    def test_woq_linear_prepacked_fusion(self, freeze_opt, cpp_wrapper):
+        weight, bias, gs = self.data.woq_weight, self.data.woq_bias, self.data.group_size
+        cases = (
+            (WOQ_Linear_Gelu_Erf_Model, (self.data.woq_input,),
+             "zentorch_woq_linear_gelu_erf", "prepacked WOQ linear + GELU(erf)"),
+            (WOQ_Linear_Add_Add_Model,
+             (self.data.woq_input, self.data.woq_add_input, self.data.woq_add_input_2),
+             "zentorch_woq_linear_add_add", "prepacked WOQ linear + add + add"),
+        )
+        for model_cls, args, counter_key, description in cases:
+            with self.subTest(op=counter_key):
+                model = model_cls(weight, bias, gs, prepacked=True).eval()
+                self._assert_woq(
+                    model,
+                    args,
+                    counter_key,
+                    description,
+                    freeze_opt=freeze_opt,
+                    cpp_wrapper=cpp_wrapper,
+                    check_out_variant=True,
+                    rtol=3e-2,
+                    atol=3e-2,
+                )
 
 
 if __name__ == "__main__":

@@ -1774,16 +1774,16 @@ def zentorch_embedding_lowering(
 #
 # WOQ schemas (see src/cpu/cpp/WOQ_Linear.cpp):
 #   zentorch_woq_linear*        : (input, weight, weight_scales,
-#                                  weight_zero_points?, bias?, *, op_name)
+#                                  weight_zero_points?, bias?, *, is_weight_prepacked, op_name)
 #   zentorch_woq_linear_add     : (input, weight, weight_scales,
 #                                  weight_zero_points?, add_input,
-#                                  bias?, *, op_name)
+#                                  bias?, *, is_weight_prepacked, op_name)
 #   zentorch_woq_linear_mul_add : (input, weight, weight_scales,
 #                                  weight_zero_points?, mul_input, add_input,
-#                                  bias?, *, op_name)
+#                                  bias?, *, is_weight_prepacked, op_name)
 #   zentorch_woq_linear_add_add : (input, weight, weight_scales,
 #                                  weight_zero_points?, add_input, add_input_2,
-#                                  bias?, *, op_name)
+#                                  bias?, *, is_weight_prepacked, op_name)
 #
 # Required tensors (always present): input, weight -> _num_required_tensors = 2.
 # weight_scales is required by schema but is appended to inputs and tracked via
@@ -1831,7 +1831,16 @@ def _make_woq_linear_unary_class(class_name, op_overload, cpp_kernel_name):
                 self.codegen_size_asserts(wrapper)
 
         @classmethod
-        def create(cls, input, weight, weight_scales, weight_zero_points, bias, name):
+        def create(
+            cls,
+            input,
+            weight,
+            weight_scales,
+            weight_zero_points,
+            bias,
+            is_weight_prepacked,
+            name,
+        ):
             # The kernel does not copy the activation, so it must be
             # contiguous at the IR level. weight is in WOQ packed
             # int32 layout and must NOT be touched.
@@ -1863,7 +1872,10 @@ def _make_woq_linear_unary_class(class_name, op_overload, cpp_kernel_name):
                 ),
                 inputs=inputs,
                 constant_args=(),
-                kwargs={"zentorch_op_name": f"{name}_out"},
+                kwargs={
+                    "is_weight_prepacked": is_weight_prepacked,
+                    "zentorch_op_name": f"{name}_out",
+                },
             )
             packed._optional_tensor_presence = [
                 True,
@@ -1942,7 +1954,15 @@ class zentorch_WoqLinearAdd(ExternKernelOut):
 
     @classmethod
     def create(
-        cls, input, weight, weight_scales, weight_zero_points, add_input, bias, name
+        cls,
+        input,
+        weight,
+        weight_scales,
+        weight_zero_points,
+        add_input,
+        bias,
+        is_weight_prepacked,
+        name,
     ):
         # The kernel does not copy the activation, so it must be contiguous
         # at the IR level; the post-op buffers are made contiguous as well.
@@ -1976,7 +1996,10 @@ class zentorch_WoqLinearAdd(ExternKernelOut):
             ),
             inputs=inputs,
             constant_args=(),
-            kwargs={"zentorch_op_name": f"{name}_out"},
+            kwargs={
+                "is_weight_prepacked": is_weight_prepacked,
+                "zentorch_op_name": f"{name}_out",
+            },
         )
         packed._optional_tensor_presence = [
             True,
@@ -2036,6 +2059,7 @@ def _make_woq_linear_binary_binary_class(class_name, op_overload, cpp_kernel_nam
             binary1_input,
             binary2_input,
             bias,
+            is_weight_prepacked,
             name,
         ):
             # The kernel does not copy the activation, so it must be contiguous
@@ -2072,7 +2096,10 @@ def _make_woq_linear_binary_binary_class(class_name, op_overload, cpp_kernel_nam
                 ),
                 inputs=inputs,
                 constant_args=(),
-                kwargs={"zentorch_op_name": f"{name}_out"},
+                kwargs={
+                    "is_weight_prepacked": is_weight_prepacked,
+                    "zentorch_op_name": f"{name}_out",
+                },
             )
             packed._optional_tensor_presence = [
                 True,
@@ -2113,6 +2140,7 @@ def zentorch_woq_linear_lowering(
     weight_scales: TensorBox,
     weight_zero_points: TensorBox = None,
     bias: TensorBox = None,
+    is_weight_prepacked=False,
     zentorch_op_name="zentorch_woq_linear",
 ):
     # Bumped when lowered to the `.out` variant; lets tests confirm the
@@ -2125,6 +2153,7 @@ def zentorch_woq_linear_lowering(
             weight_scales,
             weight_zero_points,
             bias,
+            is_weight_prepacked,
             zentorch_op_name,
         )
     )
@@ -2140,6 +2169,7 @@ def zentorch_woq_linear_relu_lowering(
     weight_scales: TensorBox,
     weight_zero_points: TensorBox = None,
     bias: TensorBox = None,
+    is_weight_prepacked=False,
     zentorch_op_name="zentorch_woq_linear_relu",
 ):
     counters["zentorch"]["zentorch_woq_linear_relu_out"] += 1
@@ -2150,6 +2180,7 @@ def zentorch_woq_linear_relu_lowering(
             weight_scales,
             weight_zero_points,
             bias,
+            is_weight_prepacked,
             zentorch_op_name,
         )
     )
@@ -2165,6 +2196,7 @@ def zentorch_woq_linear_sigmoid_lowering(
     weight_scales: TensorBox,
     weight_zero_points: TensorBox = None,
     bias: TensorBox = None,
+    is_weight_prepacked=False,
     zentorch_op_name="zentorch_woq_linear_sigmoid",
 ):
     counters["zentorch"]["zentorch_woq_linear_sigmoid_out"] += 1
@@ -2175,6 +2207,7 @@ def zentorch_woq_linear_sigmoid_lowering(
             weight_scales,
             weight_zero_points,
             bias,
+            is_weight_prepacked,
             zentorch_op_name,
         )
     )
@@ -2190,6 +2223,7 @@ def zentorch_woq_linear_gelu_tanh_lowering(
     weight_scales: TensorBox,
     weight_zero_points: TensorBox = None,
     bias: TensorBox = None,
+    is_weight_prepacked=False,
     zentorch_op_name="zentorch_woq_linear_gelu_tanh",
 ):
     counters["zentorch"]["zentorch_woq_linear_gelu_tanh_out"] += 1
@@ -2200,6 +2234,7 @@ def zentorch_woq_linear_gelu_tanh_lowering(
             weight_scales,
             weight_zero_points,
             bias,
+            is_weight_prepacked,
             zentorch_op_name,
         )
     )
@@ -2215,6 +2250,7 @@ def zentorch_woq_linear_gelu_erf_lowering(
     weight_scales: TensorBox,
     weight_zero_points: TensorBox = None,
     bias: TensorBox = None,
+    is_weight_prepacked=False,
     zentorch_op_name="zentorch_woq_linear_gelu_erf",
 ):
     counters["zentorch"]["zentorch_woq_linear_gelu_erf_out"] += 1
@@ -2225,6 +2261,7 @@ def zentorch_woq_linear_gelu_erf_lowering(
             weight_scales,
             weight_zero_points,
             bias,
+            is_weight_prepacked,
             zentorch_op_name,
         )
     )
@@ -2241,6 +2278,7 @@ def zentorch_woq_linear_add_lowering(
     weight_zero_points: TensorBox,
     add_input: TensorBox,
     bias: TensorBox = None,
+    is_weight_prepacked=False,
     zentorch_op_name="zentorch_woq_linear_add",
 ):
     counters["zentorch"]["zentorch_woq_linear_add_out"] += 1
@@ -2252,6 +2290,7 @@ def zentorch_woq_linear_add_lowering(
             weight_zero_points,
             add_input,
             bias,
+            is_weight_prepacked,
             zentorch_op_name,
         )
     )
@@ -2269,6 +2308,7 @@ def zentorch_woq_linear_mul_add_lowering(
     mul_input: TensorBox,
     add_input: TensorBox,
     bias: TensorBox = None,
+    is_weight_prepacked=False,
     zentorch_op_name="zentorch_woq_linear_mul_add",
 ):
     counters["zentorch"]["zentorch_woq_linear_mul_add_out"] += 1
@@ -2281,6 +2321,7 @@ def zentorch_woq_linear_mul_add_lowering(
             mul_input,
             add_input,
             bias,
+            is_weight_prepacked,
             zentorch_op_name,
         )
     )
@@ -2298,6 +2339,7 @@ def zentorch_woq_linear_add_add_lowering(
     add_input: TensorBox,
     add_input_2: TensorBox,
     bias: TensorBox = None,
+    is_weight_prepacked=False,
     zentorch_op_name="zentorch_woq_linear_add_add",
 ):
     counters["zentorch"]["zentorch_woq_linear_add_add_out"] += 1
@@ -2310,6 +2352,7 @@ def zentorch_woq_linear_add_add_lowering(
             add_input,
             add_input_2,
             bias,
+            is_weight_prepacked,
             zentorch_op_name,
         )
     )

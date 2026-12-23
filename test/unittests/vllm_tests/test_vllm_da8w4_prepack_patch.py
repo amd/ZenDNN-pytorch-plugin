@@ -3,8 +3,9 @@
 # All rights reserved.
 # ******************************************************************************
 
-"""_da8w4_prepack_patch.py: the int32 [N, K/8] DA8W4 layout and the load-time
-prepack (gates, marker, counter, param rebind, reload, fused MLP guard)."""
+"""_da8w4_prepack_patch.py: the int32 [N, K/8] DA8W4 layout and the DA8W4 and
+W4A16 load-time prepack (gates, marker, counter, param rebind, reload, fused MLP
+guard)."""
 
 import os
 import types
@@ -20,6 +21,7 @@ _PREPACK_OP_AVAILABLE = hasattr(
     torch.ops.zentorch, "zentorch_weight_prepack_for_s4_linear"
 )
 _COUNTER = "zentorch_weight_prepack_for_s4_linear"
+_WOQ_COUNTER = "zentorch_weight_prepack_for_s4_linear_w4a16"
 _PREPACK = "VLLM_ZENTORCH_WEIGHT_PREPACK"
 
 
@@ -95,9 +97,9 @@ def _kernel_and_layer(out_features=64, in_features=256, group_size=64, repacked=
 
 
 def _process(kernel, layer, prepack="1", w4a8="1"):
-    with unittest.mock.patch.dict(
-        os.environ, {_PREPACK: prepack, "VLLM_CPU_INT4_W4A8": w4a8}
-    ):
+    # VLLM_RELOAD_MODE=direct turns the prepack off.
+    env = {_PREPACK: prepack, "VLLM_CPU_INT4_W4A8": w4a8, "VLLM_RELOAD_MODE": "layerwise"}
+    with unittest.mock.patch.dict(os.environ, env):
         kernel.process_weights_after_loading(layer)
 
 
@@ -122,12 +124,13 @@ class TestDa8w4PrepackPatch(unittest.TestCase):
         torch.testing.assert_close(out.float(), ref, atol=5e-2, rtol=5e-2)
 
     def test_w4a16_keeps_transposed_view(self):
-        """The patch leaves the W4A16 path and its [K/8, N] view to vLLM."""
+        """With prepack off, the W4A16 path and its [K/8, N] view stay vLLM's."""
         kernel, layer, dq = _kernel_and_layer()
         x = torch.randn(4, 256, dtype=torch.bfloat16)
-        _process(kernel, layer, w4a8="0")
+        _process(kernel, layer, prepack="0", w4a8="0")
         # The original returns early for a processed layer.
-        _process(kernel, layer, w4a8="0")
+        _process(kernel, layer, prepack="0", w4a8="0")
+        self.assertFalse(getattr(layer, "_zentorch_weight_prepacked", False))
         self.assertFalse(getattr(layer, "_zentorch_da8w4", False))
         self.assertEqual(layer._zentorch_woq_packed.dtype, torch.int32)
         self.assertEqual(tuple(layer._zentorch_woq_packed.shape), (256 // 8, 64))
@@ -135,6 +138,90 @@ class TestDa8w4PrepackPatch(unittest.TestCase):
         out = kernel.apply_weights(layer, x, None)
         ref = x.float() @ dq.t()
         torch.testing.assert_close(out.float(), ref, atol=5e-2, rtol=5e-2)
+
+    def test_w4a16_prepack_on_and_off(self):
+        """A symmetric W4A16 layer is prepacked; the result matches the plain one.
+
+        N=1 (e.g. a one-label score head) is the case where the [K/8, N] view
+        counts as contiguous.
+        """
+        from zentorch._utils import counters
+
+        x = torch.randn(4, 256, dtype=torch.bfloat16)
+        keepalive = []
+        for n in (64, 1):
+            with self.subTest(n=n):
+                results = []
+                for prepack, prepacked in (("1", 1), ("0", 0)):
+                    counters.clear()
+                    kernel, layer, dq = _kernel_and_layer(out_features=n)
+                    _process(kernel, layer, prepack=prepack, w4a8="0")
+                    packed = layer._zentorch_woq_packed
+                    keepalive.append(packed)
+                    self.assertEqual(
+                        bool(getattr(layer, "_zentorch_weight_prepacked", False)),
+                        bool(prepacked),
+                        msg=prepack,
+                    )
+                    self.assertEqual(counters["zentorch"][_WOQ_COUNTER], prepacked)
+                    # Same [K/8, N] view as vLLM's, backed by the loaded param.
+                    self.assertEqual(tuple(packed.shape), (256 // 8, n))
+                    self.assertEqual(packed.stride(), (1, 256 // 8))
+                    # vLLM 0.33 empties the loaded param instead.
+                    if layer.weight_packed.numel() != 0:
+                        self.assertEqual(
+                            layer.weight_packed.data_ptr(), packed.data_ptr()
+                        )
+                    results.append(kernel.apply_weights(layer, x, None))
+                torch.testing.assert_close(
+                    results[0], results[1], atol=1e-2, rtol=1e-2
+                )
+                torch.testing.assert_close(
+                    results[0].float(), x.float() @ dq.t(), atol=5e-2, rtol=5e-2
+                )
+
+    def test_w4a16_asymmetric_layer_is_not_prepacked(self):
+        """The prepack is symmetric only: a layer with zero points stays plain."""
+        from zentorch._utils import counters
+
+        kernel, layer, _ = _kernel_and_layer()
+        _process(kernel, layer, prepack="0", w4a8="0")
+        layer._zentorch_woq_zero_point = torch.zeros(4, 64, dtype=torch.int8)
+        counters.clear()
+        _process(kernel, layer, w4a8="0")
+        self.assertFalse(getattr(layer, "_zentorch_weight_prepacked", False))
+        self.assertEqual(counters["zentorch"][_WOQ_COUNTER], 0)
+
+    def test_w4a16_non_bf16_activation_is_not_prepacked(self):
+        """The prepack is for a bf16 activation: a float32 layer stays plain."""
+        from zentorch._utils import counters
+
+        kernel, layer, _ = _kernel_and_layer()
+        kernel.config.act_type = torch.float32
+        counters.clear()
+        _process(kernel, layer, w4a8="0")
+        self.assertFalse(getattr(layer, "_zentorch_weight_prepacked", False))
+        self.assertEqual(counters["zentorch"][_WOQ_COUNTER], 0)
+
+    def test_w4a16_group_size_not_multiple_of_4_is_not_prepacked(self):
+        """vLLM accepts any divisor of K; the prepack op needs K or a multiple of 4."""
+        from zentorch._utils import counters
+
+        kernel, layer, _ = _kernel_and_layer(group_size=2)
+        counters.clear()
+        _process(kernel, layer, w4a8="0")
+        self.assertFalse(getattr(layer, "_zentorch_weight_prepacked", False))
+        self.assertEqual(counters["zentorch"][_WOQ_COUNTER], 0)
+
+    def test_w4a16_layerwise_reload_of_prepacked_layer_raises(self):
+        kernel, layer, _ = _kernel_and_layer()
+        _process(kernel, layer, w4a8="0")
+        self.assertTrue(layer._zentorch_weight_prepacked)
+        with unittest.mock.patch(
+            "zentorch.vllm._da8w4_prepack_patch.layer_is_reloading",
+            return_value=True,
+        ), self.assertRaisesRegex(RuntimeError, "Layerwise reload is not supported"):
+            _process(kernel, layer, w4a8="0")
 
     def test_prepack_on_and_off(self):
         from zentorch._utils import counters
@@ -210,10 +297,11 @@ class TestDa8w4PrepackPatch(unittest.TestCase):
         from zentorch._utils import counters
 
         kernel, layer, _ = _kernel_and_layer(64, 128, 32, repacked=True)
-        layer._zentorch_da8w4_prepacked = True
+        packed = layer._zentorch_da8w4_packed
+        layer._zentorch_weight_prepacked = True
         counters.clear()
         _process(kernel, layer)
-        self.assertFalse(getattr(layer, "_zentorch_weight_prepacked", False))
+        self.assertIs(layer._zentorch_da8w4_packed, packed)
         self.assertEqual(counters["zentorch"][_COUNTER], 0)
 
     def test_non_da8w4_layer_is_left_alone(self):

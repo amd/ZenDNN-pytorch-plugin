@@ -33,6 +33,7 @@ def create_woq_linear_compute() -> CallFunction:
         Arg(),
         Arg(),
         Arg(),
+        is_weight_prepacked=KeywordArg("is_weight_prepacked"),
         zentorch_op_name=KeywordArg("zentorch_op_name"),
     )
 
@@ -171,6 +172,7 @@ def register_woq_linear_binary_binary_patterns() -> None:
                     add_1: Any,
                     add_2: Any,
                     *,
+                    is_weight_prepacked: bool = False,
                     zentorch_op_name: Any = None,
                 ) -> None:
                     def repl(
@@ -184,13 +186,25 @@ def register_woq_linear_binary_binary_patterns() -> None:
                     ) -> torch.Tensor:
                         counters["zentorch"][ckey] += 1
                         if pattern_idx == 0:
-                            return zop(arg_0, arg_1, arg_2, arg_3, add_1, add_2, arg_4)
+                            return zop(
+                                arg_0, arg_1, arg_2, arg_3, add_1, add_2, arg_4,
+                                is_weight_prepacked=is_weight_prepacked,
+                            )
                         elif pattern_idx == 1:
-                            return zop(arg_1, arg_2, arg_3, arg_4, arg_0, add_2, add_1)
+                            return zop(
+                                arg_1, arg_2, arg_3, arg_4, arg_0, add_2, add_1,
+                                is_weight_prepacked=is_weight_prepacked,
+                            )
                         elif pattern_idx == 2:
-                            return zop(arg_1, arg_2, arg_3, arg_4, add_2, arg_0, add_1)
+                            return zop(
+                                arg_1, arg_2, arg_3, arg_4, add_2, arg_0, add_1,
+                                is_weight_prepacked=is_weight_prepacked,
+                            )
                         else:
-                            return zop(arg_2, arg_3, arg_4, add_1, arg_1, arg_0, add_2)
+                            return zop(
+                                arg_2, arg_3, arg_4, add_1, arg_1, arg_0, add_2,
+                                is_weight_prepacked=is_weight_prepacked,
+                            )
 
                     match.replace_by_example(
                         repl, [arg_0, arg_1, arg_2, arg_3, arg_4, add_1, add_2]
